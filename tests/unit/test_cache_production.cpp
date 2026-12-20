@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -1072,6 +1074,334 @@ void test_dp_router_factory_and_observability() {
     CHECK(eng->server_info().dp_size == 2);
 }
 
+// ---------------------------------------------------------------------------------------------------
+// SsdStore: Strided16K checksum, striped tail reads, extended ring metadata, zero-copy reads
+// ---------------------------------------------------------------------------------------------------
+void fill_pattern(uint8_t* p, uint64_t n, uint64_t seed) {
+    uint64_t x = seed * 0x9E3779B97F4A7C15ULL + 1ULL; // xorshift64, never 0 for the seeds used here
+    for (uint64_t i = 0; i < n; ++i) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        p[i] = static_cast<uint8_t>(x >> 24);
+    }
+}
+
+void make_big_snap(RecurrentStateSnapshot* s, const Hash256& fp, const std::string& fam, uint32_t plen,
+                   const char* key, uint64_t bytes, uint64_t seed) {
+    s->entry_hash     = blake3_hash(key, std::strlen(key));
+    s->build_fp       = fp;
+    s->prompt_len     = plen;
+    s->model_family   = fam;
+    s->layout_version = 1;
+    s->num_sections   = 1;
+    s->sections[0]    = SnapshotSectionDesc{snapshot_tag('B', 'I', 'G', '1'), 0, 0, bytes};
+    CHECK(AlignedBuffer::allocate(bytes, &s->payload).ok());
+    fill_pattern(s->payload.ptr, bytes, seed);
+}
+
+void xor_file_byte(const std::string& path, uint64_t off, uint8_t mask) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    CHECK(f.good());
+    f.seekg(static_cast<std::streamoff>(off));
+    char c = 0;
+    f.read(&c, 1);
+    CHECK(f.good());
+    c = static_cast<char>(static_cast<unsigned char>(c) ^ mask);
+    f.seekp(static_cast<std::streamoff>(off));
+    f.write(&c, 1);
+    CHECK(f.good());
+}
+
+void set_file_byte(const std::string& path, uint64_t off, uint8_t value) {
+    std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+    CHECK(f.good());
+    f.seekp(static_cast<std::streamoff>(off));
+    const char c = static_cast<char>(value);
+    f.write(&c, 1);
+    CHECK(f.good());
+}
+
+constexpr uint64_t kTailPaddingOff = offsetof(SsdLeafTailHeaderV2, padding);
+constexpr uint64_t kTailTagOff     = offsetof(SsdLeafTailHeaderV2, reserved_u32);
+constexpr uint64_t kPagePaddingOff = offsetof(SsdGlobalPageHeader, padding);
+
+void test_ssd_checksum_function() {
+    std::vector<uint8_t> buf(64 * 1024);
+    fill_pattern(buf.data(), buf.size(), 7);
+    // <= 16 KiB: Strided16K degenerates to the full hash.
+    CHECK(ssd_payload_checksum(buf.data(), kSsdFileAlign, SsdChecksumMode::Full) ==
+          ssd_payload_checksum(buf.data(), kSsdFileAlign, SsdChecksumMode::Strided16K));
+    CHECK(ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Full) !=
+          ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Strided16K));
+    CHECK(ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Full) == blake3_hash(buf.data(), buf.size()));
+    // Strided covers the first 256 B of every 16 KiB page.
+    const Hash256 base = ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Strided16K);
+    for (uint64_t page = 0; page < 4; ++page) {
+        uint8_t& b = buf[static_cast<size_t>(page * kSsdFileAlign + 255)];
+        b = static_cast<uint8_t>(b ^ 0x5Au);
+        CHECK(ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Strided16K) != base);
+        b = static_cast<uint8_t>(b ^ 0x5Au);
+        CHECK(ssd_payload_checksum(buf.data(), buf.size(), SsdChecksumMode::Strided16K) == base);
+    }
+    // The length is part of the strided hash.
+    CHECK(ssd_payload_checksum(buf.data(), buf.size() - kSsdFileAlign, SsdChecksumMode::Strided16K) != base);
+}
+
+void test_ssd_strided_mode_on_disk() {
+    const std::string dir = fresh_dir("armature_test_ssd_strided");
+    const Hash256 fp = blake3_hash("fp-strided", 10);
+    const KVPoolGeometry geom = small_geom();
+    const SsdStoreIdentity ident{"fam_strided", 1};
+    constexpr uint64_t kBytes = 4 * kSsdFileAlign;
+
+    RecurrentStateSnapshot full_a, str_b, str_c, str_d, full_e, str_f;
+    make_big_snap(&full_a, fp, "fam_strided", 10, "s_full_a", kBytes, 1);
+    make_big_snap(&str_b,  fp, "fam_strided", 20, "s_str_b",  kBytes, 2);
+    make_big_snap(&str_c,  fp, "fam_strided", 30, "s_str_c",  kBytes, 3);
+    make_big_snap(&str_d,  fp, "fam_strided", 40, "s_str_d",  kBytes, 4);
+    make_big_snap(&full_e, fp, "fam_strided", 50, "s_full_e", kBytes, 5);
+    make_big_snap(&str_f,  fp, "fam_strided", 60, "s_str_f",  kBytes, 6);
+    {
+        SsdStore s;
+        CHECK(s.checksum_mode() == SsdChecksumMode::Full); // default: legacy-compatible
+        CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, ident, 2).ok());
+        CHECK(s.write_leaf_snapshot(full_a).ok());
+        s.set_checksum_mode(SsdChecksumMode::Strided16K);
+        CHECK(s.checksum_mode() == SsdChecksumMode::Strided16K);
+        CHECK(s.write_leaf_snapshot(str_b).ok());
+        CHECK(s.write_leaf_snapshot(str_c).ok());
+        CHECK(s.write_leaf_snapshot(str_d).ok());
+        CHECK(s.write_leaf_snapshot(str_f).ok());
+        s.set_checksum_mode(SsdChecksumMode::Full);
+        CHECK(s.write_leaf_snapshot(full_e).ok());
+        s.close();
+    }
+    const auto path_of = [&](const RecurrentStateSnapshot& r) { return dir + "/" + hash_to_hex(r.entry_hash) + ".idt"; };
+
+    // Sampled-region corruption: rejected in both modes.
+    xor_file_byte(path_of(str_b), kSsdFileAlign + 2 * kSsdFileAlign + 17, 0x40);   // page 2, byte 17
+    xor_file_byte(path_of(full_a), kSsdFileAlign + 3 * kSsdFileAlign + 200, 0x01); // page 3, byte 200
+    // Unsampled byte: Full rejects it, Strided16K by design samples only 256 B / page.
+    xor_file_byte(path_of(full_e), kSsdFileAlign + kSsdFileAlign + 300, 0x01);
+    xor_file_byte(path_of(str_c), kSsdFileAlign + kSsdFileAlign + 300, 0x01);
+    // Mode flip Strided -> Full tag and unknown tag value: never silently accepted.
+    set_file_byte(path_of(str_d), kTailTagOff, 0x02);
+    set_file_byte(path_of(str_f), kTailTagOff, 0x09);
+
+    SsdStore s;
+    CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, ident, 2).ok());
+    // Restart index: str_f (unknown tag) is skipped; everything else is advertised, strided tails included.
+    CHECK((s.tail_prompt_lengths() == std::vector<uint32_t>{10, 20, 30, 40, 50}));
+    RecurrentStateSnapshot out;
+    CHECK(!s.read_leaf_snapshot(str_b.entry_hash, &out).ok());
+    CHECK(!s.read_leaf_snapshot(full_a.entry_hash, &out).ok());
+    CHECK(!s.read_leaf_snapshot(full_e.entry_hash, &out).ok());
+    CHECK(!s.read_leaf_snapshot(str_d.entry_hash, &out).ok());
+    CHECK(!s.read_leaf_snapshot(str_f.entry_hash, &out).ok());
+    CHECK(s.read_leaf_snapshot(str_c.entry_hash, &out).ok()); // documented strided blind spot
+    s.close();
+
+    // Pristine strided files verify (written under a Strided16K store, read by a Full-default store).
+    const std::string pdir = fresh_dir("armature_test_ssd_strided_ok");
+    SsdStore w;
+    CHECK(w.open(pdir, 64ULL * 1024 * 1024, fp, geom, ident, 1).ok());
+    w.set_checksum_mode(SsdChecksumMode::Strided16K);
+    RecurrentStateSnapshot g;
+    make_big_snap(&g, fp, "fam_strided", 77, "s_ok", kBytes, 9);
+    CHECK(w.write_leaf_snapshot(g).ok());
+    w.close();
+    SsdStore r;
+    CHECK(r.open(pdir, 64ULL * 1024 * 1024, fp, geom, ident, 1).ok());
+    CHECK(r.checksum_mode() == SsdChecksumMode::Full);
+    CHECK((r.tail_prompt_lengths() == std::vector<uint32_t>{77}));
+    CHECK(r.read_leaf_snapshot(g.entry_hash, &out).ok());
+    CHECK(out.payload.size == kBytes && std::memcmp(out.payload.ptr, g.payload.ptr, kBytes) == 0);
+    r.close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::remove_all(pdir, ec);
+}
+
+void test_ssd_strided_pages() {
+    const std::string dir = fresh_dir("armature_test_ssd_strided_pages");
+    const Hash256 fp = blake3_hash("fp-spages", 9);
+    const KVPoolGeometry geom = small_geom();
+    constexpr uint64_t kBytes = 3 * kSsdFileAlign;
+    AlignedBuffer src, dst;
+    CHECK(AlignedBuffer::allocate(kBytes, &src).ok());
+    CHECK(AlignedBuffer::allocate(kBytes, &dst).ok());
+    fill_pattern(src.ptr, kBytes, 11);
+    const Hash256 hs = blake3_hash("page-s", 6), hf = blake3_hash("page-f", 6), hu = blake3_hash("page-u", 6);
+
+    SsdStore s;
+    CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, SsdStoreIdentity{"fam_pages", 1}, 2).ok());
+    s.set_checksum_mode(SsdChecksumMode::Strided16K);
+    CHECK(s.write_page(hs, src.ptr, kBytes).ok());
+    CHECK(s.write_page(hu, src.ptr, kBytes).ok());
+    s.set_checksum_mode(SsdChecksumMode::Full);
+    CHECK(s.write_page(hf, src.ptr, kBytes).ok());
+
+    for (const Hash256* h : {&hs, &hf, &hu}) {
+        std::memset(dst.ptr, 0, kBytes);
+        CHECK(s.read_page(*h, dst.ptr, kBytes).ok());
+        CHECK(std::memcmp(dst.ptr, src.ptr, kBytes) == 0);
+    }
+    const std::string ps = dir + "/" + hash_to_hex(hs) + ".ips";
+    const std::string pf = dir + "/" + hash_to_hex(hf) + ".ips";
+    const std::string pu = dir + "/" + hash_to_hex(hu) + ".ips";
+    xor_file_byte(ps, kSsdFileAlign + kSsdFileAlign + 5, 0x10);       // sampled byte
+    xor_file_byte(pf, kSsdFileAlign + kSsdFileAlign + 300, 0x10);     // Full catches unsampled bytes too
+    set_file_byte(pu, kPagePaddingOff + 32, 0x07);                    // unknown mode byte
+    CHECK(!s.read_page(hs, dst.ptr, kBytes).ok());
+    CHECK(!s.read_page(hf, dst.ptr, kBytes).ok());
+    CHECK(!s.read_page(hu, dst.ptr, kBytes).ok());
+    // Swapping the stored mode of an intact Full page must fail verification (payload > 16 KiB).
+    const Hash256 hw = blake3_hash("page-w", 6);
+    CHECK(s.write_page(hw, src.ptr, kBytes).ok());
+    CHECK(s.read_page(hw, dst.ptr, kBytes).ok());
+    set_file_byte(dir + "/" + hash_to_hex(hw) + ".ips", kPagePaddingOff + 32, 0x01);
+    CHECK(!s.read_page(hw, dst.ptr, kBytes).ok());
+    s.close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void test_ssd_striped_tail_reads() {
+    const std::string dir = fresh_dir("armature_test_ssd_striped");
+    const Hash256 fp = blake3_hash("fp-striped", 10);
+    const KVPoolGeometry geom = small_geom();
+    const SsdStoreIdentity ident{"fam_striped", 1};
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    const uint64_t sizes[] = {
+        4 * kMiB - kSsdFileAlign,         // just below the striping threshold
+        4 * kMiB,                         // exactly at it
+        4 * kMiB + kSsdFileAlign,         // one page over
+        4 * kMiB + 5 * kSsdFileAlign,     // odd page count
+        9 * kMiB + 3 * kSsdFileAlign,     // multiple uneven stripes
+    };
+    for (const uint32_t io_threads : {1u, 2u, 4u, 7u}) {
+        for (const SsdChecksumMode mode : {SsdChecksumMode::Full, SsdChecksumMode::Strided16K}) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+            SsdStore s;
+            CHECK(s.open(dir, 256ULL * kMiB, fp, geom, ident, io_threads).ok());
+            s.set_checksum_mode(mode);
+            uint32_t plen = 1;
+            for (const uint64_t bytes : sizes) {
+                RecurrentStateSnapshot snap;
+                const std::string key = "stripe_" + std::to_string(bytes) + "_" + std::to_string(io_threads);
+                make_big_snap(&snap, fp, "fam_striped", plen++, key.c_str(), bytes, bytes / kSsdFileAlign + io_threads);
+                CHECK(s.write_leaf_snapshot(snap).ok());
+
+                RecurrentStateSnapshot out;
+                CHECK(s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+                CHECK(out.payload.size == bytes && std::memcmp(out.payload.ptr, snap.payload.ptr, bytes) == 0);
+
+                // Zero-copy read into a caller-owned buffer (exact capacity), then a too-small one.
+                AlignedBuffer dst;
+                CHECK(AlignedBuffer::allocate(bytes, &dst).ok());
+                std::memset(dst.ptr, 0xEE, bytes);
+                RecurrentStateSnapshot meta;
+                uint64_t got = 0;
+                CHECK(s.read_leaf_snapshot_into(snap.entry_hash, dst.ptr, bytes, &meta, &got).ok());
+                CHECK(got == bytes && meta.prompt_len == snap.prompt_len && !meta.payload.valid());
+                CHECK(std::memcmp(dst.ptr, snap.payload.ptr, bytes) == 0);
+                CHECK(!s.read_leaf_snapshot_into(snap.entry_hash, dst.ptr, bytes - kSsdFileAlign, &meta, &got).ok());
+                CHECK(!s.read_leaf_snapshot_into(snap.entry_hash, dst.ptr + 1, bytes, &meta, &got).ok()); // misaligned
+
+                // Same read issued from inside a read-pool job must not deadlock (no nested striping).
+                std::atomic<bool> job_ok{false};
+                s.enqueue_priority_read([&] {
+                    RecurrentStateSnapshot inner;
+                    job_ok.store(s.read_leaf_snapshot(snap.entry_hash, &inner).ok() &&
+                                 inner.payload.size == bytes &&
+                                 std::memcmp(inner.payload.ptr, snap.payload.ptr, bytes) == 0);
+                });
+                s.flush_pending();
+                CHECK(job_ok.load());
+            }
+            s.close();
+        }
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void test_ssd_striped_read_detects_corruption() {
+    const std::string dir = fresh_dir("armature_test_ssd_striped_bad");
+    const Hash256 fp = blake3_hash("fp-striped-bad", 14);
+    const KVPoolGeometry geom = small_geom();
+    constexpr uint64_t kBytes = 6ULL * 1024 * 1024 + 7 * kSsdFileAlign;
+    SsdStore s;
+    CHECK(s.open(dir, 128ULL * 1024 * 1024, fp, geom, SsdStoreIdentity{"fam_sb", 1}, 4).ok());
+    RecurrentStateSnapshot snap;
+    make_big_snap(&snap, fp, "fam_sb", 5, "sb", kBytes, 21);
+    CHECK(s.write_leaf_snapshot(snap).ok());
+    RecurrentStateSnapshot out;
+    CHECK(s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+    // Corrupt the very last page (served by the final, shortest stripe) and a mid-file byte.
+    const std::string path = dir + "/" + hash_to_hex(snap.entry_hash) + ".idt";
+    xor_file_byte(path, kSsdFileAlign + kBytes - 1, 0x80);
+    CHECK(!s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+    xor_file_byte(path, kSsdFileAlign + kBytes - 1, 0x80); // restore
+    CHECK(s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+    xor_file_byte(path, kSsdFileAlign + 3 * 1024 * 1024 + 11, 0x02);
+    CHECK(!s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+    // Truncation: header payload_bytes no longer matches fstat => rejected before any big allocation.
+    std::filesystem::resize_file(path, kSsdFileAlign + kBytes - kSsdFileAlign);
+    CHECK(!s.read_leaf_snapshot(snap.entry_hash, &out).ok());
+    s.close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+void test_ssd_ring_metadata_roundtrip() {
+    const std::string dir = fresh_dir("armature_test_ssd_ring_meta");
+    const Hash256 fp = blake3_hash("fp-ring", 7);
+    const KVPoolGeometry geom = small_geom();
+    const SsdStoreIdentity ident{"fam_ring", 1};
+    RecurrentStateSnapshot with_meta, legacy;
+    fill_snap(&with_meta, fp, "fam_ring", 300, "ring_meta", 0x5A);
+    fill_snap(&legacy, fp, "fam_ring", 301, "ring_legacy", 0xA5);
+    with_meta.ring.swa_rows        = 1040;
+    with_meta.ring.draft_ctx_rows  = 2112;
+    with_meta.ring.kv_dtype        = static_cast<uint8_t>(KVDtype::Q8_B32);
+    with_meta.ring.has_draft_state = 0x03; // bitmask, not a bool
+    {
+        SsdStore s;
+        CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, ident, 2).ok());
+        CHECK(s.write_leaf_snapshot(with_meta).ok());
+        CHECK(s.write_leaf_snapshot(legacy).ok());
+        s.close();
+    }
+    SsdStore s;
+    CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, ident, 2).ok());
+    RecurrentStateSnapshot out;
+    CHECK(s.read_leaf_snapshot(with_meta.entry_hash, &out).ok());
+    CHECK(out.ring.swa_rows == 1040 && out.ring.draft_ctx_rows == 2112);
+    CHECK(out.ring.kv_dtype == static_cast<uint8_t>(KVDtype::Q8_B32) && out.ring.has_draft_state == 0x03);
+    AlignedBuffer dst;
+    CHECK(AlignedBuffer::allocate(kSsdFileAlign, &dst).ok());
+    RecurrentStateSnapshot meta;
+    CHECK(s.read_leaf_snapshot_into(with_meta.entry_hash, dst.ptr, kSsdFileAlign, &meta).ok());
+    CHECK(meta.ring.swa_rows == 1040 && meta.ring.has_draft_state == 0x03 && dst.ptr[0] == 0x5A);
+
+    // Default / legacy snapshots read back all-zero metadata.
+    CHECK(s.read_leaf_snapshot(legacy.entry_hash, &out).ok());
+    CHECK(out.ring.swa_rows == 0 && out.ring.draft_ctx_rows == 0 && out.ring.kv_dtype == 0 &&
+          out.ring.has_draft_state == 0);
+    // A file whose reserved ring bytes are zero (written by a pre-extension build) behaves identically.
+    const std::string path = dir + "/" + hash_to_hex(with_meta.entry_hash) + ".idt";
+    for (uint64_t i = 0; i < 16; ++i) set_file_byte(path, kTailPaddingOff + 64 + i, 0);
+    CHECK(s.read_leaf_snapshot(with_meta.entry_hash, &out).ok());
+    CHECK(out.ring.swa_rows == 0 && out.ring.draft_ctx_rows == 0 && out.ring.has_draft_state == 0);
+    CHECK(out.payload.ptr[0] == 0x5A && out.prompt_len == 300);
+    s.close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1086,6 +1416,12 @@ int main() {
     test_ssd_tail_index_and_restart();
     test_ssd_batch_reads_and_modes();
     test_ssd_async_writes_claims_and_close();
+    test_ssd_checksum_function();
+    test_ssd_strided_mode_on_disk();
+    test_ssd_strided_pages();
+    test_ssd_striped_tail_reads();
+    test_ssd_striped_read_detects_corruption();
+    test_ssd_ring_metadata_roundtrip();
     test_dp_router_balance_and_lifetime();
     test_dp_router_concurrent_submit_is_balanced();
     test_dp_router_factory_and_observability();

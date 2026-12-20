@@ -155,6 +155,16 @@ struct AlignedBuffer {
     bool valid() const noexcept { return ptr != nullptr && size > 0; }
 };
 
+// Optional extensible ring/recurrent metadata persisted in the `.idt` tail header (reserved padding, so
+// legacy files and legacy writers read/write all-zero defaults). Families map their per-region byte counts
+// (e.g. swa/conv/draft/hot-bf16) onto `RecurrentStateSnapshot::sections`.
+struct RingSnapshotMeta {
+    uint32_t swa_rows        = 0; // unrolled sliding-window rows captured
+    uint32_t draft_ctx_rows  = 0; // draft-context rows captured
+    uint8_t  kv_dtype        = 0; // raw `KVDtype` value of the captured rows
+    uint8_t  has_draft_state = 0; // family-defined bitmask (e.g. bit0 / bit1 = draft-state kinds)
+};
+
 struct RecurrentStateSnapshot {
     Hash256       entry_hash{};
     Hash256       build_fp{};
@@ -164,9 +174,20 @@ struct RecurrentStateSnapshot {
     uint32_t      num_sections   = 0;
     std::array<SnapshotSectionDesc, kMaxSnapshotSections> sections{};
     AlignedBuffer payload;
+    RingSnapshotMeta ring{}; // appended last: existing aggregate initializers stay valid
 
     uint64_t payload_bytes() const noexcept { return payload.size; }
 };
+
+// Payload checksum flavor persisted per file. `Full` (default) hashes every byte. `Strided16K` hashes
+// `len` plus the first 256 B of every 16 KiB page (payloads <= 16 KiB hash fully), making verification of
+// multi-100 MB snapshots nearly free. Readers ALWAYS verify with the mode stored on disk.
+enum class SsdChecksumMode : uint8_t {
+    Full       = 0,
+    Strided16K = 1,
+};
+
+Hash256 ssd_payload_checksum(const void* data, uint64_t len, SsdChecksumMode mode) noexcept;
 
 // Pure-CPU BLAKE3 helpers (no external crypto dependency).
 Hash256 blake3_hash(const void* data, size_t len) noexcept;
@@ -617,6 +638,21 @@ public:
     Status write_leaf_snapshot(const RecurrentStateSnapshot& snap);
     Status read_leaf_snapshot(const Hash256& entry_hash, RecurrentStateSnapshot* out);
 
+    // Zero-copy variant: reads the payload straight into a caller-owned, 16 KiB-aligned `aligned_dst`
+    // (`dst_capacity` >= payload bytes, checked AFTER header validation; otherwise InvalidArgument).
+    // `out_meta` receives every field except `payload` (left untouched); `out_payload_bytes` the payload size.
+    // On checksum failure the destination contents are unspecified.
+    Status read_leaf_snapshot_into(const Hash256& entry_hash,
+                                   void* aligned_dst,
+                                   uint64_t dst_capacity,
+                                   RecurrentStateSnapshot* out_meta,
+                                   uint64_t* out_payload_bytes = nullptr);
+
+    // Checksum flavor used by SUBSEQUENT writes (default Full). Existing files keep the mode they were
+    // written with and are verified accordingly.
+    void            set_checksum_mode(SsdChecksumMode mode) noexcept;
+    SsdChecksumMode checksum_mode() const noexcept;
+
     // Parallel batch load of equally-sized pages (`bytes_each` 16 KiB-aligned, one dst per hash) across
     // up to `io_threads` threads. On any failure the first error is returned (other pages may be filled).
     Status read_pages_batch(const std::vector<Hash256>& prefix_hashes,
@@ -651,6 +687,12 @@ public:
     SsdStoreStats stats() const noexcept;
 
 private:
+    Status read_leaf_core(const Hash256& entry_hash,
+                          void* ext_dst,
+                          uint64_t ext_capacity,
+                          RecurrentStateSnapshot* out,
+                          uint64_t* out_payload_bytes);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
