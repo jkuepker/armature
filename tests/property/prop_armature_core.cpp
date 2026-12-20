@@ -298,6 +298,45 @@ void prop_muse_glimmer_parser_chunk_invariance(std::mt19937_64& rng) {
     }
 }
 
+void prop_kv_geometry_contract(std::mt19937_64& rng) {
+    const KVDtype dtypes[] = {
+        KVDtype::BF16, KVDtype::Q8_B32, KVDtype::WHT_KQ8B16_VQ8B32,
+        KVDtype::WHT_KQ8B16_VQ4B32, KVDtype::FP8_E4M3, KVDtype::FP4_E2M1_G16,
+    };
+    for (int trial = 0; trial < 100; ++trial) {
+        KVGeometrySpec spec{};
+        spec.num_full_layers = 1 + static_cast<uint32_t>(rng() % 16);
+        spec.num_kv_heads    = 1 + static_cast<uint32_t>(rng() % 8);
+        spec.head_dim        = (trial % 3 == 0) ? 128u : (32u * (1u + static_cast<uint32_t>(rng() % 4)));
+        const uint32_t pt    = 32u * (1u + static_cast<uint32_t>(rng() % 8));
+        const KVDtype dt     = dtypes[rng() % (sizeof(dtypes) / sizeof(dtypes[0]))];
+        KVPoolGeometry g{};
+        const Status st = KVPoolGeometry::compute(spec, dt, pt, &g);
+        const bool is_wht = (dt == KVDtype::WHT_KQ8B16_VQ8B32 || dt == KVDtype::WHT_KQ8B16_VQ4B32);
+        if (is_wht && spec.head_dim != 128) {
+            CHECK(st.code == ErrorCode::Unsupported);
+            continue;
+        }
+        CHECK(st.ok());
+        const uint64_t elems = static_cast<uint64_t>(spec.num_kv_heads) * spec.head_dim;
+        if (dt == KVDtype::FP8_E4M3) {
+            CHECK(g.layer_token_bytes == elems + (elems / 32ULL) * 2ULL);
+        } else if (dt == KVDtype::FP4_E2M1_G16) {
+            CHECK(g.layer_token_bytes == (elems / 2ULL) + (elems / 16ULL));
+        } else if (dt == KVDtype::BF16) {
+            CHECK(g.layer_token_bytes == elems * 4ULL);
+        }
+        CHECK(g.page_bytes == g.layer_token_bytes * spec.num_full_layers * pt);
+        CHECK((g.page_disk_bytes % kSsdFileAlign) == 0 && g.page_disk_bytes >= g.page_bytes);
+    }
+    // Malformed index config must fail cleanly.
+    KVGeometrySpec bad{2, 2, 128, 0, 0, 64, 0};
+    KVPoolGeometry out{};
+    CHECK(!KVPoolGeometry::compute(bad, KVDtype::BF16, 256, &out).ok());
+    KVGeometrySpec bad2{2, 2, 128, 0, 0, 0, 4};
+    CHECK(!KVPoolGeometry::compute(bad2, KVDtype::BF16, 256, &out).ok());
+}
+
 } // namespace
 
 int main() {
@@ -310,6 +349,7 @@ int main() {
     prop_dp_router_accounting(rng);
     prop_tekken_pretokenize_lossless(rng);
     prop_muse_glimmer_parser_chunk_invariance(rng);
+    prop_kv_geometry_contract(rng);
     std::printf("prop_armature_core: ALL PASS\n");
     return 0;
 }
