@@ -41,8 +41,10 @@ struct DirectFile {
     bool valid() const noexcept { return fd >= 0; }
 };
 
-Status open_direct_read(const char* path, DirectFile* out) noexcept;
-Status open_direct_write_create(const char* path, DirectFile* out) noexcept;
+// `force_buffered == true` skips O_DIRECT / F_NOCACHE (plain buffered fd, `used_direct == false`);
+// used by tests and by callers that already know the filesystem rejects direct I/O.
+Status open_direct_read(const char* path, DirectFile* out, bool force_buffered = false) noexcept;
+Status open_direct_write_create(const char* path, DirectFile* out, bool force_buffered = false) noexcept;
 
 Status pread_all(int fd, void* dst, uint64_t bytes, uint64_t offset) noexcept;
 Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t offset) noexcept;

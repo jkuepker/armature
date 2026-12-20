@@ -25,11 +25,18 @@ void DirectFile::close() noexcept {
     used_direct = false;
 }
 
-Status open_direct_read(const char* path, DirectFile* out) noexcept {
+Status open_direct_read(const char* path, DirectFile* out, bool force_buffered) noexcept {
     if (!path || !out) {
         return Status::Err(ErrorCode::InvalidArgument, "open_direct_read: null arg");
     }
     out->close();
+    if (force_buffered) {
+        const int bfd = ::open(path, O_RDONLY);
+        if (bfd < 0) return Status::Err(ErrorCode::IoError, "open_direct_read (buffered) failed");
+        out->fd = bfd;
+        out->used_direct = false;
+        return Status::Ok();
+    }
 
 #if defined(__linux__) && defined(O_DIRECT)
     int fd = ::open(path, O_RDONLY | O_DIRECT);
@@ -64,13 +71,20 @@ Status open_direct_read(const char* path, DirectFile* out) noexcept {
 #endif
 }
 
-Status open_direct_write_create(const char* path, DirectFile* out) noexcept {
+Status open_direct_write_create(const char* path, DirectFile* out, bool force_buffered) noexcept {
     if (!path || !out) {
         return Status::Err(ErrorCode::InvalidArgument, "open_direct_write_create: null arg");
     }
     out->close();
 
     constexpr int base_flags = O_WRONLY | O_CREAT | O_TRUNC;
+    if (force_buffered) {
+        const int bfd = ::open(path, base_flags, 0644);
+        if (bfd < 0) return Status::Err(ErrorCode::IoError, "open_direct_write_create (buffered) failed");
+        out->fd = bfd;
+        out->used_direct = false;
+        return Status::Ok();
+    }
 #if defined(__linux__) && defined(O_DIRECT)
     int fd = ::open(path, base_flags | O_DIRECT, 0644);
     if (fd >= 0) {
