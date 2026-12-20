@@ -446,6 +446,18 @@ void test_fitq_semantic_rejections() {
             return parse_fitq(sp(f), f.size(), {}, &i).ok();
         };
         CHECK(accepts(",\"source_files\":{" + sf + "}"));
+        {
+            FitqBuilder sb = make_fitq_all_kinds();
+            const auto  sfile = sb.build(sb.header_text(",\"source_files\":{\"a.json\":{\"bytes\":42,\"sha256\":\"" + hex64('e') +
+                                                        "\"},\"b.bin\":{\"bytes\":7,\"sha256\":\"" + hex64('f') + "\"}}"));
+            FitqInfo    si;
+            CHECK(parse_fitq(sp(sfile), sfile.size(), {}, &si).ok());
+            const auto& se = si.meta.source_file_entries;
+            CHECK(si.meta.source_files.size() == 2 && se.size() == 2);
+            for (size_t k = 0; k < se.size(); ++k) CHECK(se[k].name == si.meta.source_files[k]);
+            CHECK(se[0].name == "a.json" && se[0].bytes == 42 && se[0].sha256 == hex64('e'));
+            CHECK(se[1].name == "b.bin" && se[1].bytes == 7 && se[1].sha256 == hex64('f'));
+        }
         CHECK(!accepts(",\"source_files\":{" + sf + "," + sf + "}"));
         CHECK(accepts(",\"drafter\":{\"target\":" + tgt + ",\"linear\":\"x\"}"));
         CHECK(!accepts(",\"drafter\":{\"target\":" + tgt + ",\"linear\":\"x\",\"linear\":\"y\"}"));
@@ -1026,6 +1038,10 @@ void test_find_json_member_span() {
     CHECK(!find_json_member_span("{\"a\"", 0, "a", &s));
     CHECK(!find_json_member_span("{\"a\":1}", 0, "a", nullptr));
     CHECK(!find_json_member_span("{}", 0, "a", &s));
+    CHECK(!find_json_member_span("{\"a\":}", 0, "a", &s));        // empty value is malformed, not an empty span
+    CHECK(!find_json_member_span("{\"a\":,\"b\":1}", 0, "b", &s));
+    CHECK(!find_json_member_span(R"({"a":1})", 0, "ab", &s)); // escaped key longer/shorter than the probe
+    CHECK(!find_json_member_span(R"({"ab":1})", 0, "a", &s));
 }
 
 void test_fitq_raw_spans() {

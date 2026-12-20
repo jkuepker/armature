@@ -161,12 +161,13 @@ size_t json_skip_value(std::string_view t, size_t i) noexcept {
         }
         return std::string_view::npos;
     }
-    // number / true / false / null
+    // number / true / false / null (an empty scalar, e.g. `{"a":}`, is malformed)
+    const size_t begin = i;
     while (i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && t[i] != ' ' && t[i] != '\t' &&
            t[i] != '\r' && t[i] != '\n') {
         ++i;
     }
-    return i;
+    return i == begin ? std::string_view::npos : i;
 }
 
 int hex_digit(char c) noexcept {
@@ -176,22 +177,28 @@ int hex_digit(char c) noexcept {
     return -1;
 }
 
-void append_utf8(std::string* out, uint32_t cp) {
+// Matches the UTF-8 encoding of `cp` against key[*pos..], advancing *pos. Allocation-free.
+bool match_utf8(uint32_t cp, std::string_view key, size_t* pos) noexcept {
+    char   buf[4];
+    size_t n = 0;
     if (cp <= 0x7F) {
-        out->push_back(static_cast<char>(cp));
+        buf[n++] = static_cast<char>(cp);
     } else if (cp <= 0x7FF) {
-        out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
-        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        buf[n++] = static_cast<char>(0xC0 | (cp >> 6));
+        buf[n++] = static_cast<char>(0x80 | (cp & 0x3F));
     } else if (cp <= 0xFFFF) {
-        out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
-        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        buf[n++] = static_cast<char>(0xE0 | (cp >> 12));
+        buf[n++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = static_cast<char>(0x80 | (cp & 0x3F));
     } else {
-        out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
-        out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        buf[n++] = static_cast<char>(0xF0 | (cp >> 18));
+        buf[n++] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+        buf[n++] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        buf[n++] = static_cast<char>(0x80 | (cp & 0x3F));
     }
+    if (*pos + n > key.size() || key.compare(*pos, n, std::string_view(buf, n)) != 0) return false;
+    *pos += n;
+    return true;
 }
 
 bool read_hex4(std::string_view s, size_t p, uint32_t* v) noexcept {
@@ -207,24 +214,25 @@ bool read_hex4(std::string_view s, size_t p, uint32_t* v) noexcept {
 }
 
 // Raw (still escaped) key text vs the logical key. Fast path when no escapes are present.
-bool raw_key_equals(std::string_view raw, std::string_view key) {
+bool raw_key_equals(std::string_view raw, std::string_view key) noexcept {
     if (raw.find('\\') == std::string_view::npos) return raw == key;
-    std::string dec;
+    size_t k = 0;  // cursor into `key`: decoded bytes are compared as they are produced
+    auto   lit = [&](char c) { return k < key.size() && key[k++] == c; };
     for (size_t i = 0; i < raw.size(); ++i) {
         if (raw[i] != '\\') {
-            dec.push_back(raw[i]);
+            if (!lit(raw[i])) return false;
             continue;
         }
         if (++i >= raw.size()) return false;
         switch (raw[i]) {
-            case '"':  dec.push_back('"'); break;
-            case '\\': dec.push_back('\\'); break;
-            case '/':  dec.push_back('/'); break;
-            case 'b':  dec.push_back('\b'); break;
-            case 'f':  dec.push_back('\f'); break;
-            case 'n':  dec.push_back('\n'); break;
-            case 'r':  dec.push_back('\r'); break;
-            case 't':  dec.push_back('\t'); break;
+            case '"':  if (!lit('"')) return false; break;
+            case '\\': if (!lit('\\')) return false; break;
+            case '/':  if (!lit('/')) return false; break;
+            case 'b':  if (!lit('\b')) return false; break;
+            case 'f':  if (!lit('\f')) return false; break;
+            case 'n':  if (!lit('\n')) return false; break;
+            case 'r':  if (!lit('\r')) return false; break;
+            case 't':  if (!lit('\t')) return false; break;
             case 'u': {
                 uint32_t cp = 0;
                 if (!read_hex4(raw, i + 1, &cp)) return false;
@@ -240,13 +248,13 @@ bool raw_key_equals(std::string_view raw, std::string_view key) {
                 } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
                     return false;
                 }
-                append_utf8(&dec, cp);
+                if (!match_utf8(cp, key, &k)) return false;
                 break;
             }
             default: return false;
         }
     }
-    return dec == key;
+    return k == key.size();
 }
 
 // Parses one tensor record. Forward-compat deviations mark the record unknown (§11.1); malformed known
@@ -775,6 +783,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
                     return fq_error("invalid meta.source_files['" + std::string(f.key) + "']");
                 }
                 m.source_files.emplace_back(f.key);
+                m.source_file_entries.push_back({std::string(f.key), bytes_v, std::move(sha)});
             }
         }
 

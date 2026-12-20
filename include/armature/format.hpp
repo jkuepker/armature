@@ -511,13 +511,20 @@ struct FitqRecord {
     std::string              unknown_reason;
 };
 
+struct FitqSourceFile {
+    std::string name;
+    uint64_t    bytes = 0;
+    std::string sha256;  // 64 lowercase hex
+};
+
 struct FitqMetaSummary {
     std::string snapshot, activation_route;
     std::string signature, weights_sha256;               // 64 lowercase hex (format-checked, hashes NOT recomputed)
     std::string model_type, model_config_sha256;
     bool        model_type_from_config = false;  // model_type came from meta.model.config.model_type (fallback)
     std::string names_layers, names_experts, names_embedding, names_head;
-    std::vector<std::string> source_files;
+    std::vector<std::string> source_files;                // names only (kept for compatibility)
+    std::vector<FitqSourceFile> source_file_entries;      // {name, bytes, sha256}, same order
     bool        partial = false;
     bool        has_drafter = false;
     std::string drafter_target_model_type, drafter_target_config_sha256, drafter_target_weights_sha256;
