@@ -15,15 +15,19 @@
 #include "../test_check.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1051,6 +1055,525 @@ void prop_suffix_last_match_len(std::mt19937_64& rng) {
     }
 }
 
+// =====================================================================================================
+// Production-superset properties (RadixPrefixTree / ContinuousBatchScheduler / SsdStore / DpRouter)
+// =====================================================================================================
+
+// Model-based: RadixPrefixTree page tiers vs a naive map of token-prefix -> {ram id, on_ssd}.
+void prop_radix_prefix_tree_model(std::mt19937_64& rng) {
+    const Hash256 fp = blake3_hash("prop-radix-fp", 13);
+    struct NodeModel {
+        int32_t ram = -1;
+        bool    ssd = false;
+        Hash256 hash{};
+    };
+    for (int trial = 0; trial < 60; ++trial) {
+        RadixPrefixTree tree(fp, 4, 0);
+        std::map<std::vector<int32_t>, NodeModel> model;
+        auto page_key = [](const std::vector<int32_t>& toks, size_t pages) {
+            return std::vector<int32_t>(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pages * 4));
+        };
+        int32_t next_pid = 1;
+        for (int step = 0; step < 80; ++step) {
+            const uint32_t op = static_cast<uint32_t>(rng() % 4);
+            if (op == 0) {
+                const size_t pages = 1 + static_cast<size_t>(rng() % 4);
+                std::vector<int32_t> toks(pages * 4);
+                for (auto& t : toks) t = static_cast<int32_t>(rng() % 2);
+                const bool on_ssd   = (rng() % 3) == 0;
+                const bool with_ram = (rng() % 4) != 0;
+                std::vector<int32_t> pids(pages, -1);
+                if (with_ram) {
+                    for (auto& p : pids) p = next_pid++;
+                }
+                std::vector<Hash256> hs;
+                tree.insert_pages(toks.data(), static_cast<uint32_t>(pages), with_ram ? pids.data() : nullptr, on_ssd, &hs);
+                CHECK(hs.size() == pages);
+                for (size_t p = 0; p < pages; ++p) {
+                    NodeModel& nm = model[page_key(toks, p + 1)];
+                    if (with_ram) nm.ram = pids[p];
+                    if (on_ssd) nm.ssd = true;
+                    nm.hash = hs[p];
+                }
+            } else if (op == 1 && !model.empty()) {
+                auto it = model.begin();
+                std::advance(it, static_cast<std::ptrdiff_t>(rng() % model.size()));
+                const uint32_t m = static_cast<uint32_t>(rng() % 3);
+                if (m == 0) {
+                    tree.mark_page_evicted_from_ram(it->second.hash);
+                    it->second.ram = -1;
+                } else if (m == 1) {
+                    tree.mark_page_on_ssd(it->second.hash);
+                    it->second.ssd = true;
+                } else {
+                    tree.mark_page_in_ram(it->second.hash, next_pid);
+                    it->second.ram = next_pid++;
+                }
+            } else {
+                std::vector<int32_t> toks;
+                if (!model.empty() && (rng() % 10) < 7) {
+                    auto it = model.begin();
+                    std::advance(it, static_cast<std::ptrdiff_t>(rng() % model.size()));
+                    toks = it->first;
+                    const size_t extra = static_cast<size_t>(rng() % 8);
+                    for (size_t i = 0; i < extra; ++i) toks.push_back(static_cast<int32_t>(rng() % 2));
+                } else {
+                    toks.resize(4 + static_cast<size_t>(rng() % 17));
+                    for (auto& t : toks) t = static_cast<int32_t>(rng() % 2);
+                }
+                const uint32_t n = static_cast<uint32_t>(toks.size());
+                const size_t max_pages = toks.size() / 4;
+                size_t matched = 0;
+                std::vector<int32_t> expect_ids;
+                bool all_ram = true;
+                for (size_t p = 1; p <= max_pages; ++p) {
+                    auto it = model.find(page_key(toks, p));
+                    if (it == model.end() || (it->second.ram < 0 && !it->second.ssd)) break;
+                    ++matched;
+                    expect_ids.push_back(it->second.ram);
+                    if (it->second.ram < 0) all_ram = false;
+                }
+                const RadixLookupResult r = tree.lookup(toks.data(), n, nullptr, false, ResumePolicy{});
+                CHECK(r.matched_full_pages == matched);
+                CHECK(r.ram_page_ids == expect_ids);
+                CHECK(r.page_hashes.size() == matched);
+                if (matched == 0) {
+                    CHECK(r.effective_resume == 0);
+                } else {
+                    CHECK(r.effective_resume == std::min<uint32_t>(static_cast<uint32_t>(matched * 4), n - 1));
+                    CHECK(r.all_pages_in_ram == all_ram);
+                    CHECK(r.any_from_ssd == !all_ram);
+                    CHECK(!r.has_leaf_snapshot);
+                }
+            }
+        }
+    }
+}
+
+// RAM snapshot accounting never exceeds the budget and always equals the bytes of live payloads.
+void prop_radix_leaf_budget(std::mt19937_64& rng) {
+    const Hash256 fp = blake3_hash("prop-leaf-fp", 12);
+    struct Live {
+        std::weak_ptr<void> w;
+        uint64_t            bytes = 0;
+    };
+    for (int trial = 0; trial < 40; ++trial) {
+        const uint64_t budget = 100 + static_cast<uint64_t>(rng() % 400);
+        RadixPrefixTree tree(fp, 4, budget);
+        std::map<std::vector<int32_t>, Live> live;
+        for (int step = 0; step < 60; ++step) {
+            const uint32_t len = 1 + static_cast<uint32_t>(rng() % 12);
+            std::vector<int32_t> toks(len);
+            for (auto& t : toks) t = static_cast<int32_t>(rng() % 2);
+            const uint64_t bytes = 1 + static_cast<uint64_t>(rng() % 100);
+            const bool on_ssd = (rng() % 3) == 0;
+            std::shared_ptr<void> snap = std::make_shared<int>(step);
+            Live lv;
+            lv.w     = snap;
+            lv.bytes = bytes;
+            tree.insert_leaf_snapshot(toks.data(), len, std::move(snap), bytes, on_ssd);
+            live[toks] = lv;
+
+            uint64_t sum = 0;
+            for (const auto& kv : live) {
+                if (!kv.second.w.expired()) sum += kv.second.bytes;
+            }
+            CHECK(tree.ram_snapshot_bytes_used() == sum);
+            CHECK(sum <= budget);
+            CHECK(!live[toks].w.expired());
+        }
+    }
+}
+
+struct PcKV final : SchedulerKVBackend {
+    std::mt19937_64*   rng = nullptr;
+    std::set<uint32_t> live;
+    uint32_t           acquired = 0, released = 0;
+    uint32_t           fail_pct = 0;
+    std::map<uint32_t, uint32_t> expected_cursor; // seq_id -> expected first chunk_start
+
+    Status acquire_slot(uint32_t id) override {
+        CHECK(live.insert(id).second);
+        ++acquired;
+        return Status::Ok();
+    }
+    void release_slot(uint32_t id) override {
+        CHECK(live.erase(id) == 1);
+        ++released;
+    }
+    Status lookup_and_restore(uint32_t id, const int32_t*, uint32_t n, SchedulerPrefixMatch* out) override {
+        // Sometimes returns an out-of-contract match (>= prompt_len): the scheduler must treat it as a miss.
+        const uint32_t r = static_cast<uint32_t>((*rng)() % (static_cast<uint64_t>(n) + 8u));
+        out->matched_tokens = r;
+        expected_cursor[id] = (r > 0 && r < n) ? r : 0u;
+        return Status::Ok();
+    }
+    Status ensure_capacity(uint32_t, uint32_t) override {
+        if (fail_pct > 0 && ((*rng)() % 100) < fail_pct) {
+            return Status::Err(ErrorCode::OutOfMemory, "pc: no pages");
+        }
+        return Status::Ok();
+    }
+};
+
+// Conservation: every acquired sequence is released exactly once, every request gets exactly one terminal
+// event, chunks are contiguous and bounded, decode positions are exact, restored cursors are honored.
+void prop_scheduler_backend_conservation(std::mt19937_64& rng) {
+    struct ReqState {
+        std::vector<TokenStreamEvent>      evs;
+        uint32_t                           prompt     = 0;
+        uint32_t                           max_tokens = 0;
+        std::shared_ptr<std::atomic<bool>> cancel;
+    };
+    static const uint32_t kGrid[] = {1, 1, 16, 32};
+    for (int trial = 0; trial < 80; ++trial) {
+        EngineConfig cfg;
+        cfg.max_num_seqs        = 1 + static_cast<uint32_t>(rng() % 4);
+        cfg.prefill_chunk       = 16 + static_cast<uint32_t>(rng() % 200);
+        cfg.busy_chunk          = 8 + static_cast<uint32_t>(rng() % cfg.prefill_chunk);
+        cfg.max_model_len       = 2048;
+        cfg.enable_prefix_cache = (rng() % 4) != 0;
+        cfg.strict_rows_exact   = (rng() % 5) == 0;
+        const uint32_t mp = static_cast<uint32_t>(rng() % 9);
+        const uint32_t g  = kGrid[rng() % 4];
+        SchedulerHooks hooks = (rng() % 2) ? SchedulerHooks::simple({7}, mp, g)
+                                           : SchedulerHooks::packed_deferred({7}, mp, g);
+        hooks.next_verify_rows = 1 + static_cast<uint32_t>(rng() % 8);
+
+        PcKV kv;
+        kv.rng      = &rng;
+        kv.fail_pct = (rng() % 3 == 0) ? 3u : 0u;
+        ContinuousBatchScheduler sched(cfg, kv, hooks);
+
+        const size_t n_req = 1 + static_cast<size_t>(rng() % 10);
+        std::vector<std::unique_ptr<ReqState>> reqs;
+        for (size_t i = 0; i < n_req; ++i) {
+            auto rs = std::make_unique<ReqState>();
+            rs->prompt     = 1 + static_cast<uint32_t>(rng() % 500);
+            rs->max_tokens = static_cast<uint32_t>(rng() % 7);
+            rs->cancel     = std::make_shared<std::atomic<bool>>(false);
+            GenerationRequest req;
+            req.request_id    = i + 1;
+            req.prompt_tokens.assign(rs->prompt, 3);
+            req.sampling.max_tokens = rs->max_tokens;
+            req.cancel_flag = rs->cancel;
+            ReqState* raw = rs.get();
+            CHECK(sched.enqueue(std::move(req), [raw](const TokenStreamEvent& ev) { raw->evs.push_back(ev); }).ok());
+            reqs.push_back(std::move(rs));
+        }
+
+        std::map<uint32_t, uint32_t> cursor;    // seq_id -> next expected chunk_start
+        std::map<uint64_t, uint32_t> generated; // request_id -> tokens emitted so far
+        for (int iter = 0; iter < 20000 && sched.has_work(); ++iter) {
+            if ((rng() % 11) == 0) reqs[rng() % reqs.size()]->cancel->store(true);
+
+            SchedulerStepPlan plan;
+            CHECK(sched.schedule_next_step(&plan).ok());
+            CHECK(plan.prefill_tasks.size() + plan.decode_tasks.size() <= cfg.max_num_seqs);
+            std::set<uint32_t> slots_seen;
+
+            for (const PrefillTask& pt : plan.prefill_tasks) {
+                CHECK(slots_seen.insert(pt.slot_id).second);
+                const ReqState& rs = *reqs[pt.request_id - 1];
+                CHECK(pt.prompt_len == rs.prompt);
+                uint32_t expect_start = 0;
+                auto cit = cursor.find(pt.seq_id);
+                if (cit != cursor.end()) {
+                    expect_start = cit->second;
+                } else if (cfg.enable_prefix_cache) {
+                    auto eit = kv.expected_cursor.find(pt.seq_id);
+                    if (eit != kv.expected_cursor.end()) expect_start = eit->second;
+                }
+                CHECK(pt.chunk_start == expect_start);
+                CHECK(pt.chunk_tokens >= 1 && pt.chunk_tokens <= cfg.prefill_chunk);
+                CHECK(pt.chunk_start + pt.chunk_tokens <= pt.prompt_len);
+                CHECK(pt.is_final_chunk == (pt.chunk_start + pt.chunk_tokens == pt.prompt_len));
+                cursor[pt.seq_id] = pt.chunk_start + pt.chunk_tokens;
+
+                const int32_t first = pt.is_final_chunk ? static_cast<int32_t>(rng() % 8) : -1;
+                CHECK(sched.complete_prefill_chunk(pt.slot_id, pt.chunk_tokens, first).ok());
+                if (pt.is_final_chunk && first >= 0 && rs.max_tokens > 0) generated[pt.request_id] = 1;
+            }
+            for (const DecodeTask& dt : plan.decode_tasks) {
+                CHECK(slots_seen.insert(dt.slot_id).second);
+                const ReqState& rs = *reqs[dt.request_id - 1];
+                CHECK(generated[dt.request_id] >= 1);
+                CHECK(dt.pos0 == rs.prompt + generated[dt.request_id] - 1);
+                const int32_t tok = static_cast<int32_t>(rng() % 8);
+                CHECK(sched.commit_decode_tokens(dt.slot_id, &tok, 1).ok());
+                generated[dt.request_id] += 1;
+            }
+        }
+
+        CHECK(!sched.has_work());
+        CHECK(sched.num_running() == 0 && sched.num_waiting() == 0);
+        CHECK(kv.live.empty() && kv.acquired == kv.released);
+        for (const auto& rs : reqs) {
+            int terminal = 0;
+            uint64_t token_sum = 0;
+            for (const auto& ev : rs->evs) {
+                token_sum += ev.token_ids.size();
+                if (ev.finish_reason != FinishReason::None) ++terminal;
+            }
+            CHECK(terminal == 1);
+            CHECK(rs->evs.back().finish_reason != FinishReason::None);
+            CHECK(rs->evs.back().metrics.completion_tokens == token_sum);
+            CHECK(token_sum <= rs->max_tokens);
+        }
+    }
+}
+
+// ---- DpRouterEngine: lifetime, balance and tie rotation -----------------------------------------------
+struct PcDpShared {
+    std::mutex mu;
+    std::vector<TokenCallback> held;
+    std::atomic<uint32_t> plp_calls{0};
+    void drain_into(std::vector<TokenCallback>* out) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto& cb : held) out->push_back(std::move(cb));
+        held.clear();
+    }
+};
+
+class PcDpEngine final : public Engine {
+public:
+    explicit PcDpEngine(std::shared_ptr<PcDpShared> s) : s_(std::move(s)) {}
+    std::string family() const override { return "pc"; }
+    Status start() override { ready_.store(true); return Status::Ok(); }
+    void   stop() override { ready_.store(false); }
+    bool   is_ready() const noexcept override { return ready_.load(); }
+    Status submit(GenerationRequest, TokenCallback cb) override {
+        std::lock_guard<std::mutex> lk(s_->mu);
+        s_->held.push_back(std::move(cb));
+        return Status::Ok();
+    }
+    Status eval_prompt_logprobs(const std::vector<int32_t>&, uint32_t, PromptLogprobsResult*) override {
+        s_->plp_calls.fetch_add(1);
+        return Status::Ok();
+    }
+    PrometheusSnapshot metrics_snapshot() const override { return {}; }
+    std::vector<SlotStatus> slots_status() const override { return {}; }
+    ServerInfo server_info() const override { return {}; }
+private:
+    std::shared_ptr<PcDpShared> s_;
+    std::atomic<bool> ready_{false};
+};
+
+struct PcDp {
+    std::vector<std::shared_ptr<PcDpShared>> shared;
+    std::unique_ptr<DpRouterEngine> dp;
+    explicit PcDp(size_t n) {
+        std::vector<std::unique_ptr<Engine>> reps;
+        for (size_t i = 0; i < n; ++i) {
+            shared.push_back(std::make_shared<PcDpShared>());
+            reps.push_back(std::make_unique<PcDpEngine>(shared.back()));
+        }
+        CHECK(DpRouterEngine::create_from_replicas(std::move(reps), &dp).ok());
+        CHECK(dp->start().ok());
+    }
+    std::vector<TokenCallback> drain_all() {
+        std::vector<TokenCallback> out;
+        for (auto& s : shared) s->drain_into(&out);
+        return out;
+    }
+};
+
+GenerationRequest pc_dp_req(uint64_t id, std::mt19937_64& rng) {
+    GenerationRequest r;
+    r.request_id = id;
+    r.prompt_tokens.resize(8);
+    for (auto& t : r.prompt_tokens) t = static_cast<int32_t>(rng() % 5000);
+    return r;
+}
+
+void prop_dp_router_lifetime_balance_and_rotation(std::mt19937_64& rng) {
+    // (a) Terminal callbacks that fire AFTER the router was destroyed must neither crash nor be lost.
+    for (int trial = 0; trial < 30; ++trial) {
+        const size_t n = 1 + static_cast<size_t>(rng() % 4);
+        const size_t k = static_cast<size_t>(rng() % 12);
+        std::vector<std::shared_ptr<PcDpShared>> shared;
+        std::atomic<size_t> user_events{0};
+        {
+            PcDp f(n);
+            shared = f.shared;
+            for (size_t i = 0; i < k; ++i) {
+                CHECK(f.dp->submit(pc_dp_req(i + 1, rng), [&](const TokenStreamEvent&) { user_events.fetch_add(1); }).ok());
+                if ((rng() % 4) == 0) (void)f.dp->cancel(i + 1);
+            }
+            CHECK(f.dp->total_active_requests() == k);
+        }
+        std::vector<TokenCallback> cbs;
+        for (auto& s : shared) s->drain_into(&cbs);
+        CHECK(cbs.size() == k);
+        std::shuffle(cbs.begin(), cbs.end(), rng);
+        TokenStreamEvent ev;
+        ev.finish_reason = FinishReason::Stop;
+        for (auto& cb : cbs) cb(ev);
+        CHECK(user_events.load() == k);
+    }
+
+    // (b) Concurrent submits stay balanced to within one request (selection+accounting is atomic).
+    for (int trial = 0; trial < 6; ++trial) {
+        const size_t n = 2 + static_cast<size_t>(rng() % 3);
+        const size_t threads = 2 + static_cast<size_t>(rng() % 3);
+        const size_t per = 8 + static_cast<size_t>(rng() % 24);
+        PcDp f(n);
+        std::atomic<uint64_t> next_id{1};
+        std::vector<std::vector<GenerationRequest>> work(threads);
+        for (auto& w : work) {
+            for (size_t i = 0; i < per; ++i) w.push_back(pc_dp_req(next_id.fetch_add(1), rng));
+        }
+        std::vector<std::thread> ts;
+        for (size_t t = 0; t < threads; ++t) {
+            ts.emplace_back([&, t] {
+                for (auto& r : work[t]) CHECK(f.dp->submit(std::move(r), nullptr).ok());
+            });
+        }
+        for (auto& t : ts) t.join();
+        uint32_t lo = std::numeric_limits<uint32_t>::max(), hi = 0;
+        for (size_t i = 0; i < n; ++i) {
+            lo = std::min(lo, f.dp->active_requests(i));
+            hi = std::max(hi, f.dp->active_requests(i));
+        }
+        CHECK(f.dp->total_active_requests() == threads * per);
+        CHECK(hi - lo <= 1);
+        TokenStreamEvent ev;
+        ev.finish_reason = FinishReason::Stop;
+        for (auto& cb : f.drain_all()) cb(ev);
+        CHECK(f.dp->total_active_requests() == 0);
+    }
+
+    // (c) eval_prompt_logprobs ties rotate: n replicas, m*n sequential calls => exactly m each.
+    for (int trial = 0; trial < 20; ++trial) {
+        const size_t n = 2 + static_cast<size_t>(rng() % 4);
+        const size_t m = 1 + static_cast<size_t>(rng() % 3);
+        PcDp f(n);
+        for (size_t i = 0; i < n * m; ++i) {
+            CHECK(f.dp->eval_prompt_logprobs({1, 2, 3}, 1, nullptr).ok());
+        }
+        for (auto& s : f.shared) CHECK(s->plp_calls.load() == m);
+        CHECK(f.dp->total_active_requests() == 0);
+    }
+}
+
+// ---- SsdStore: validated tail index across restarts, header corruption, bounded async writeback --------
+void prop_ssd_tail_index_and_async_cap(std::mt19937_64& rng) {
+    const Hash256 fp = blake3_hash("prop-ssd-tail", 13);
+    KVGeometrySpec spec{4, 2, 64, 0, 0, 0, 0};
+    KVPoolGeometry geom;
+    CHECK(KVPoolGeometry::compute(spec, KVDtype::BF16, 64, &geom).ok());
+    const SsdStoreIdentity ident{"prop_tail_family", 1};
+    const std::string dir = (std::filesystem::temp_directory_path() / "armature_prop_ssd_tail").string();
+
+    for (int trial = 0; trial < 12; ++trial) {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+
+        struct Entry {
+            Hash256  hash{};
+            uint32_t len     = 0;
+            uint8_t  fill    = 0;
+            bool     corrupt = false;
+        };
+        std::vector<Entry> entries;
+        {
+            SsdStore s;
+            CHECK(s.open(dir, 256ULL * 1024 * 1024, fp, geom, ident, 1 + static_cast<uint32_t>(rng() % 4)).ok());
+            const size_t n = 1 + static_cast<size_t>(rng() % 8);
+            for (size_t i = 0; i < n; ++i) {
+                Entry e;
+                e.len  = 1 + static_cast<uint32_t>(rng() % 100);
+                e.fill = static_cast<uint8_t>(1 + rng() % 250);
+                const uint64_t tag = (static_cast<uint64_t>(trial) << 32) | i;
+                e.hash = blake3_hash(&tag, sizeof(tag));
+                RecurrentStateSnapshot snap;
+                snap.entry_hash     = e.hash;
+                snap.build_fp       = fp;
+                snap.prompt_len     = e.len;
+                snap.model_family   = ident.model_family;
+                snap.layout_version = 1;
+                snap.num_sections   = 1;
+                snap.sections[0]    = SnapshotSectionDesc{snapshot_tag('P', 'R', 'P', '0'), 0, 0, kSsdFileAlign};
+                CHECK(AlignedBuffer::allocate(kSsdFileAlign, &snap.payload).ok());
+                std::memset(snap.payload.ptr, e.fill, kSsdFileAlign);
+                CHECK(s.write_leaf_snapshot(snap).ok());
+                entries.push_back(e);
+            }
+            s.close();
+        }
+        // Corrupt a random subset by flipping a byte in a validated header field.
+        static const std::pair<size_t, size_t> kRanges[] = {{0, 8}, {12, 16}, {20, 32}, {32, 96}};
+        for (auto& e : entries) {
+            if ((rng() % 3) != 0) continue;
+            const auto& range = kRanges[rng() % 4];
+            const size_t off = range.first + static_cast<size_t>(rng() % (range.second - range.first));
+            const std::string path = dir + "/" + hash_to_hex(e.hash) + ".idt";
+            std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+            CHECK(f.good());
+            f.seekg(static_cast<std::streamoff>(off));
+            char c = 0;
+            f.read(&c, 1);
+            c = static_cast<char>(static_cast<unsigned char>(c) ^ static_cast<unsigned char>(1 + rng() % 255));
+            f.seekp(static_cast<std::streamoff>(off));
+            f.write(&c, 1);
+            CHECK(f.good());
+            e.corrupt = true;
+        }
+        std::set<uint32_t> expect_lens;
+        for (const auto& e : entries) {
+            if (!e.corrupt) expect_lens.insert(e.len);
+        }
+
+        SsdStore s;
+        CHECK(s.open(dir, 256ULL * 1024 * 1024, fp, geom, ident).ok());
+        const std::vector<uint32_t> got = s.tail_prompt_lengths();
+        CHECK(std::vector<uint32_t>(expect_lens.begin(), expect_lens.end()) == got);
+        for (const auto& e : entries) {
+            RecurrentStateSnapshot out;
+            const Status st = s.read_leaf_snapshot(e.hash, &out);
+            if (e.corrupt) {
+                CHECK(!st.ok());
+            } else {
+                CHECK(st.ok());
+                CHECK(out.prompt_len == e.len && out.payload.ptr[0] == e.fill);
+            }
+        }
+
+        // Async writeback cap: accepted iff size <= cap && pending <= cap - size; counters stay exact.
+        const uint64_t cap = 1000 + static_cast<uint64_t>(rng() % 4000);
+        s.set_max_pending_write_bytes(cap);
+        std::atomic<bool> gate{false};
+        std::atomic<int>  ran{0};
+        uint64_t model_pending = 0, expect_dropped = 0;
+        int accepted = 0;
+        const size_t attempts = 1 + static_cast<size_t>(rng() % 12);
+        for (size_t i = 0; i < attempts; ++i) {
+            const uint64_t sz = 1 + static_cast<uint64_t>(rng() % 2500);
+            const bool expect_ok = (sz <= cap && model_pending <= cap - sz);
+            const bool ok = s.try_enqueue_async_write(sz, [&] {
+                while (!gate.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                ran.fetch_add(1);
+            });
+            CHECK(ok == expect_ok);
+            if (expect_ok) {
+                model_pending += sz;
+                ++accepted;
+            } else {
+                ++expect_dropped;
+            }
+            CHECK(s.pending_write_bytes() == model_pending);
+            CHECK(s.pending_write_bytes() <= cap);
+        }
+        CHECK(s.dropped_writes_total() == expect_dropped);
+        gate.store(true);
+        s.flush_pending();
+        CHECK(s.pending_write_bytes() == 0 && ran.load() == accepted);
+        s.close();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1072,6 +1595,11 @@ int main() {
     prop_nemochonk_malformed_call_id_fallback(rng);
     prop_dp_router_duplicate_request_id(rng);
     prop_suffix_last_match_len(rng);
+    prop_radix_prefix_tree_model(rng);
+    prop_radix_leaf_budget(rng);
+    prop_scheduler_backend_conservation(rng);
+    prop_dp_router_lifetime_balance_and_rotation(rng);
+    prop_ssd_tail_index_and_async_cap(rng);
     std::printf("prop_armature_core: ALL PASS\n");
     return 0;
 }
