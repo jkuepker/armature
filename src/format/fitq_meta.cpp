@@ -33,7 +33,11 @@ Status fq_error(const std::string& msg) {
 
 constexpr bool is_pow2(uint64_t x) noexcept { return x > 0 && (x & (x - 1)) == 0; }
 
-bool mul_u64(uint64_t a, uint64_t b, uint64_t* r) noexcept { return !__builtin_mul_overflow(a, b, r); }
+bool mul_u64(uint64_t a, uint64_t b, uint64_t* r) noexcept {
+    if (b != 0 && a > std::numeric_limits<uint64_t>::max() / b) return false;
+    *r = a * b;
+    return true;
+}
 
 constexpr uint64_t ceil_div32(uint64_t n) noexcept { return n / 32 + ((n % 32) != 0 ? 1 : 0); }
 
@@ -407,7 +411,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
         element                       root_el;
         if (parser.parse(json).get(root_el) != simdjson::SUCCESS) return fq_error("malformed header JSON");
         simdjson::dom::object root;
-        if (root_el.get_object().get(root) != simdjson::SUCCESS || root.size() != 4) {
+        if (root_el.get_object().get(root) != simdjson::SUCCESS || root.size() != 4 || !keys_unique(root)) {
             return fq_error("header must be an object with exactly 4 keys (format, version, meta, tensors)");
         }
         element    j_format, j_version, j_meta_el, j_tensors_el;
@@ -445,6 +449,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
         if (!find_key(meta, "tensor_sha256", &j_tsha_el) || j_tsha_el.get_object().get(j_tsha) != simdjson::SUCCESS) {
             return fq_error("missing meta.tensor_sha256");
         }
+        if (!keys_unique(j_tsha)) return fq_error("duplicate key in meta.tensor_sha256");
         if (!find_key(meta, "weights_sha256", &v) || !as_string(v, &m.weights_sha256) || !is_hex64(m.weights_sha256)) {
             return fq_error("invalid meta.weights_sha256");
         }
@@ -455,7 +460,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
         // meta.names: exactly 4 non-empty strings.
         {
             simdjson::dom::object names;
-            if (!find_key(meta, "names", &v) || v.get_object().get(names) != simdjson::SUCCESS || names.size() != 4) {
+            if (!find_key(meta, "names", &v) || v.get_object().get(names) != simdjson::SUCCESS || names.size() != 4 || !keys_unique(names)) {
                 return fq_error("malformed meta.names");
             }
             auto req = [&](const char* k, std::string* dst) -> bool {
@@ -487,9 +492,11 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
             element               e;
             std::string           mt, cs;
             if (v.get_object().get(jd) != simdjson::SUCCESS) return fq_error("meta.drafter must be an object");
+            if (!keys_unique(jd)) return fq_error("duplicate key in meta.drafter");
             if (!find_key(jd, "target", &e) || e.get_object().get(jt) != simdjson::SUCCESS) {
                 return fq_error("meta.drafter.target missing");
             }
+            if (!keys_unique(jt)) return fq_error("duplicate key in meta.drafter.target");
             if (!find_key(jt, "model_type", &e) || !as_string(e, &mt) || mt.empty()) {
                 return fq_error("meta.drafter.target.model_type invalid");
             }
@@ -509,13 +516,14 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
         if (find_key(meta, "source_files", &v) && v.type() != ET::NULL_VALUE) {
             simdjson::dom::object jsf;
             if (v.get_object().get(jsf) != simdjson::SUCCESS) return fq_error("meta.source_files must be an object");
+            if (!keys_unique(jsf)) return fq_error("duplicate key in meta.source_files");
             for (auto f : jsf) {
                 if (!valid_source_filename(f.key)) return fq_error("invalid meta.source_files entry '" + std::string(f.key) + "'");
                 simdjson::dom::object fo;
                 element               jb, jh;
                 uint64_t              bytes_v = 0;
                 std::string           sha;
-                if (f.value.get_object().get(fo) != simdjson::SUCCESS || fo.size() != 2 || !find_key(fo, "bytes", &jb) ||
+                if (f.value.get_object().get(fo) != simdjson::SUCCESS || fo.size() != 2 || !keys_unique(fo) || !find_key(fo, "bytes", &jb) ||
                     !as_u64(jb, &bytes_v) || !find_key(fo, "sha256", &jh) || !as_string(jh, &sha) || !is_hex64(sha)) {
                     return fq_error("invalid meta.source_files['" + std::string(f.key) + "']");
                 }

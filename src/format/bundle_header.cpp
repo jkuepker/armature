@@ -216,6 +216,9 @@ Status validate_tensor_desc(const BundleTensorDesc& d, const BundleInfo& info) {
     if (d.aux_bytes != 0 && !range_within(d.aux_offset, d.aux_bytes, slab)) {
         return desc_error("aux range exceeds its slab");
     }
+    if (info.format_version == kFormatVersionV2 && d.aux_bytes != 0 && (d.aux_offset % kTensorAlign) != 0) {
+        return desc_error("aux_offset is not 128 B aligned");
+    }
     return Status::Ok();
 }
 

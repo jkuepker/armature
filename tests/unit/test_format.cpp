@@ -221,6 +221,13 @@ void test_layout_and_desc_validators() {
     d.byte_length = 16385;            CHECK(!validate_tensor_desc(d, info).ok());
     d = make_desc("aux", 0, 128); d.aux_offset = 16384; d.aux_bytes = 128;
     CHECK(!validate_tensor_desc(d, info).ok());                                    // aux OOB
+    // v2: aux_offset must be 128 B aligned when aux_bytes != 0 (v1 stays lenient).
+    d = make_desc("aux", 0, 128); d.aux_offset = 64; d.aux_bytes = 64;
+    CHECK(!validate_tensor_desc(d, info).ok());
+    d.aux_offset = 128;
+    CHECK(validate_tensor_desc(d, info).ok());
+    d.aux_offset = 64; d.aux_bytes = 0;                                            // no aux => offset ignored
+    CHECK(validate_tensor_desc(d, info).ok());
     // v1 ignores tensor_flags (unwired bit selects nothing): wired slab only.
     BundleInfo v1;
     CHECK(decode_bundle_header(make_header_v1(), &v1).ok());
@@ -408,6 +415,33 @@ void test_fitq_semantic_rejections() {
         FitqParseOptions o;
         o.allow_overlap = true;
         CHECK(parse_fitq(sp(f2), f2.size(), o, &i).ok());
+    }
+    // Duplicate keys in container objects (meta.source_files / meta.drafter / drafter.target): each control
+    // without the duplicate is accepted, the duplicated variant is rejected.
+    {
+        FitqBuilder b = make_fitq_all_kinds();
+        FitqInfo    i;
+        const std::string sf   = "\"a.bin\":{\"bytes\":1,\"sha256\":\"" + hex64('e') + "\"}";
+        const std::string tgt  = "{\"model_type\":\"m\",\"config_sha256\":\"" + hex64('f') + "\"}";
+        auto accepts = [&](const std::string& extra) {
+            const auto f = b.build(b.header_text(extra));
+            return parse_fitq(sp(f), f.size(), {}, &i).ok();
+        };
+        CHECK(accepts(",\"source_files\":{" + sf + "}"));
+        CHECK(!accepts(",\"source_files\":{" + sf + "," + sf + "}"));
+        CHECK(accepts(",\"drafter\":{\"target\":" + tgt + ",\"linear\":\"x\"}"));
+        CHECK(!accepts(",\"drafter\":{\"target\":" + tgt + ",\"linear\":\"x\",\"linear\":\"y\"}"));
+        const std::string tgt_dup = "{\"model_type\":\"m\",\"model_type\":\"m\",\"config_sha256\":\"" + hex64('f') + "\"}";
+        CHECK(!accepts(",\"drafter\":{\"target\":" + tgt_dup + "}"));
+        // Duplicate meta key (e.g. two "snapshot" entries) and duplicate tensors key.
+        CHECK(!accepts(",\"snapshot\":\"a\",\"snapshot\":\"b\""));
+        CHECK(accepts(",\"snapshot\":\"a\""));
+        // Duplicate record name in `tensors` paired with a same-size tensor_sha256 map.
+        FitqBuilder d;
+        d.add("e", "\"kind\":\"exact\",\"layer\":0,\"role\":\"r\",\"shape\":[2],\"dtype\":\"U8\"", {{"data", 2}});
+        d.add("e", "\"kind\":\"exact\",\"layer\":0,\"role\":\"r\",\"shape\":[2],\"dtype\":\"U8\"", {{"data", 2}});
+        const auto df = d.build();
+        CHECK(!parse_fitq(sp(df), df.size(), {}, &i).ok());
     }
     // meta.partial rejected unless allowed; sizes/stats forbidden.
     {
