@@ -419,6 +419,205 @@ void prop_fitq_packed_size_never_wraps() {
     CHECK(accepted > 20 && rejected > 20);
 }
 
+// ---- P9 (flavor-aware family wire ids) -------------------------------------------------------------
+void prop_family_flavor_aware() {
+    Rng r(g_seed ^ 0x09);
+    // Independent oracle tables, index = wire id (0 and 6+ are unassigned).
+    const std::string_view stator[6] = {"", families::kInkling2, families::kQwen4, families::kDeepSeekV41,
+                                        families::kMuseGlimmer, families::kNemoChonk};
+    const std::string_view dynamo[6] = {"", families::kInkling2, families::kQwen4, families::kMuseGlimmer, "", ""};
+    int                    known = 0;
+    for (int t = 0; t < g_trials * 4; ++t) {
+        const uint16_t     w  = r.below(3) == 0 ? static_cast<uint16_t>(r.below(8)) : static_cast<uint16_t>(r.next());
+        const BundleFlavor f  = r.coin() ? BundleFlavor::Stator : BundleFlavor::Dynamo;
+        const std::string_view want = w > 5 ? std::string_view{} : (f == BundleFlavor::Stator ? stator[w] : dynamo[w]);
+        CHECK(family_from_wire_id(f, w) == want);
+        CHECK(family_from_wire_id(w) == family_from_wire_id(BundleFlavor::Stator, w));
+        if (w == 0) continue;
+        const uint8_t tok = static_cast<uint8_t>(1 + r.below(255));
+        const BundleHeader h = f == BundleFlavor::Stator ? make_header_v2(kStatorMagic, w, tok)
+                                                         : make_header_v2(kDynamoMagic, w, tok);
+        BundleInfo info;
+        CHECK(decode_bundle_header(h, &info).ok());
+        CHECK(info.flavor == f && info.family_wire == w && std::string_view(info.family) == want);
+        known += !want.empty();
+    }
+    CHECK(known > 50);
+}
+
+// ---- P10 (packedrow record sizes vs an independent oracle) -------------------------------------------
+std::string pr_trellis_json(const FitqCodeSpec& s) {
+    char centre[48];
+    std::snprintf(centre, sizeof centre, "%.8f", s.centre());
+    return "\"code\":\"" + std::string(s.name) + "\",\"effort\":\"e\",\"unit\":0.5,\"centre\":" + centre +
+           ",\"L\":" + std::to_string(s.L) + ",\"kS\":" + std::to_string(s.kS) + ",\"V\":4";
+}
+
+void prop_packedrow_sizes_match_oracle() {
+    Rng r(g_seed ^ 0x0A);
+    int accepted = 0, rejected = 0;
+    for (int t = 0; t < g_trials; ++t) {
+        const FitqCodeSpec& s = kFitqCodeSpecs[r.below(7)];
+        const uint64_t      rows = 1 + r.below(40);
+        const int           mode = static_cast<int>(r.below(4));  // 0 ok, 1 bad streams, 2 bad scale, 3 d % 32 != 0
+        const uint64_t      d    = mode == 3 ? 32 * (1 + r.below(40)) + 1 + r.below(31) : 32 * (1 + r.below(40));
+        // Oracle: every ring (full 256-value tiles + one tail ring) is ceil((nvals/4) * kS / 32) u32 words.
+        auto ring = [&](uint64_t nvals) { return nvals == 0 ? 0 : ((nvals / 4) * s.kS + 31) / 32; };
+        const uint64_t stride  = (d / 256) * ring(256) + ring(d % 256);
+        const uint64_t want    = rows * stride * 4;
+        uint64_t       streams = want, scale = 2 * rows;
+        if (mode == 1) streams = r.coin() || want <= 4 ? want + 4 * (1 + r.below(3)) : want - 4 * (1 + r.below(1));
+        if (mode == 2) scale = r.coin() || rows == 1 ? scale + 2 : scale - 2;
+        FitqBuilder b;
+        b.add("lut",
+              "\"kind\":\"packedrow\",\"layer\":0,\"role\":\"x\",\"shape\":[" + std::to_string(rows) + "," + std::to_string(d) +
+                  "]," + pr_trellis_json(s),
+              {{"scale", scale}, {"streams", streams}});
+        const auto f = b.build();
+        FitqInfo   info;
+        FitqParseOptions pr;
+        pr.accept_packedrow = true;
+        const bool ok = parse_fitq(sp(f), f.size(), pr, &info).ok();
+        CHECK(ok == (mode == 0));
+        {   // Default options never recognize packedrow (dynamo-compatible forward-compat unknown), whatever the sizes.
+            FitqInfo legacy;
+            CHECK(parse_fitq(sp(f), f.size(), {}, &legacy).ok());
+            CHECK(legacy.records[0].is_unknown && legacy.records[0].kind == FitqRecordKind::Unknown);
+        }
+        if (ok) {
+            ++accepted;
+            CHECK(info.records.size() == 1 && info.records[0].kind == FitqRecordKind::PackedRow);
+            CHECK(info.records[0].parts[static_cast<size_t>(info.records[0].primary)].nbytes == want);
+        } else {
+            ++rejected;
+        }
+    }
+    CHECK(accepted > 10 && rejected > 10);
+}
+
+// ---- P11 (duplicate keys rejected at any nesting depth) ----------------------------------------------
+// Random JSON tree with unique keys; `inject_at` (>= 0) appends a duplicate of "k0" to the inject_at-th object.
+std::string gen_tree(Rng& r, int depth, int inject_at, int* objects) {
+    const int   idx = (*objects)++;
+    const int   n   = 1 + static_cast<int>(r.below(4));
+    std::string s   = "{";
+    for (int i = 0; i < n; ++i) {
+        if (i) s += ",";
+        s += "\"k" + std::to_string(i) + "\":";
+        const uint64_t pick = depth > 0 ? r.below(5) : 9;
+        if (pick == 0) s += gen_tree(r, depth - 1, inject_at, objects);
+        else if (pick == 1) s += "[" + gen_tree(r, depth - 1, inject_at, objects) + ",1," + gen_tree(r, depth - 1, inject_at, objects) + "]";
+        else if (pick == 2) s += "\"v" + std::to_string(r.below(100)) + "\"";
+        else s += std::to_string(r.below(1000));
+    }
+    if (idx == inject_at) s += ",\"k0\":0";
+    return s + "}";
+}
+
+void prop_nested_duplicate_keys_rejected() {
+    Rng               r(g_seed ^ 0x0B);
+    const FitqBuilder b = make_fitq_all_kinds();
+    int               dup_rejected = 0;
+    for (int t = 0; t < g_trials; ++t) {
+        const uint64_t tree_seed = r.next();
+        Rng            count_rng(tree_seed);
+        int            objects = 0;
+        (void)gen_tree(count_rng, 4, -1, &objects);
+        const int inject = static_cast<int>(r.below(static_cast<uint64_t>(objects)));
+        Rng       clean_rng(tree_seed), dup_rng(tree_seed);
+        int       o1 = 0, o2 = 0;
+        const std::string clean = gen_tree(clean_rng, 4, -1, &o1);
+        const std::string dup   = gen_tree(dup_rng, 4, inject, &o2);
+        CHECK(o1 == objects && o2 == objects && clean != dup);
+        FitqInfo   info;
+        const auto ok_file  = b.build(b.header_text(",\"model\":{\"config\":" + clean + "}"));
+        const auto bad_file = b.build(b.header_text(",\"model\":{\"config\":" + dup + "}"));
+        CHECK(parse_fitq(sp(ok_file), ok_file.size(), {}, &info).ok());
+        CHECK(!parse_fitq(sp(bad_file), bad_file.size(), {}, &info).ok());
+        ++dup_rejected;
+    }
+    CHECK(dup_rejected == g_trials);
+}
+
+// ---- P12 (raw JSON member spans survive hostile decoys) ----------------------------------------------
+void prop_raw_spans_match_text() {
+    Rng               r(g_seed ^ 0x0C);
+    const FitqBuilder b = make_fitq_all_kinds();
+    static const char* const kAtoms[] = {"{", "}", "[", "]", ",", ":", "a", " ", "\\\"", "\\\\", "tensors", "meta", "\\u0041"};
+    for (int t = 0; t < g_trials; ++t) {
+        std::string junk;
+        const size_t n = static_cast<size_t>(r.below(30));
+        for (size_t i = 0; i < n; ++i) junk += kAtoms[r.below(sizeof(kAtoms) / sizeof(kAtoms[0]))];
+        std::string decoy = "\"snapshot\":\"" + junk + "\",";
+        if (r.coin()) {
+            Rng         tr(r.next());
+            int         objs = 0;
+            decoy += "\"model\":{\"config\":" + gen_tree(tr, 3, -1, &objs) + "},";
+        }
+        std::string text = b.header_text();
+        const auto  mp   = text.find("\"meta\":{");
+        text.insert(mp + 8, decoy);
+        const auto f = b.build(text);
+        FitqInfo   info;
+        Status     st = parse_fitq(sp(f), f.size(), {}, &info);
+        if (!st.ok()) std::fprintf(stderr, "decoy parse failed: %s\n  text=%s\n", st.message.c_str(), text.c_str());
+        CHECK(st.ok());
+        auto slice = [&](JsonSpan s) {
+            CHECK(s.begin <= s.end && s.end <= f.size());
+            return std::string(reinterpret_cast<const char*>(f.data()) + s.begin, static_cast<size_t>(s.size()));
+        };
+        const size_t tp = text.rfind(",\"tensors\":");
+        CHECK(tp != std::string::npos);
+        CHECK(slice(info.raw.tensors_json) == text.substr(tp + 11, text.size() - 1 - (tp + 11)));
+        const size_t meta_b = text.find("\"meta\":") + 7;
+        CHECK(slice(info.raw.meta_json) == text.substr(meta_b, tp - meta_b));
+        const size_t ts_b = text.find("\"tensor_sha256\":") + 16;
+        const size_t ts_e = text.find(",\"weights_sha256\":", ts_b);
+        CHECK(slice(info.raw.tensor_sha256_json) == text.substr(ts_b, ts_e - ts_b));
+        CHECK(slice(info.raw.weights_sha256_hex) == hex64('c') && slice(info.raw.signature_hex) == hex64('d'));
+        CHECK(slice(info.raw.json_text) == text);
+    }
+}
+
+// ---- P13 (strict layout + gaps vs an independent oracle) ---------------------------------------------
+void prop_strict_layout_matches_oracle() {
+    Rng              r(g_seed ^ 0x0D);
+    FitqParseOptions strict;
+    strict.strict_layout = true;
+    for (int t = 0; t < g_trials; ++t) {
+        const size_t n = 1 + r.below(8);
+        std::vector<uint64_t> sizes(n);
+        for (auto& s : sizes) s = 1 + r.below(200);
+        auto name = [](size_t i) { return "r0" + std::to_string(i); };  // i < 8: sorted == numeric order
+        auto add  = [&](FitqBuilder& b, size_t i) {
+            b.add(name(i), "\"kind\":\"exact\",\"layer\":0,\"role\":\"r\",\"shape\":[" + std::to_string(sizes[i]) + "],\"dtype\":\"U8\"",
+                  {{"data", sizes[i]}});
+        };
+        FitqBuilder fwd;
+        for (size_t i = 0; i < n; ++i) add(fwd, i);
+        std::vector<JsonSpan> want;
+        uint64_t              end = 0;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t off = (end + 63) / 64 * 64;
+            if (i > 0 && off > end) want.push_back({end, off});
+            end = off + sizes[i];
+        }
+        const auto f = fwd.build();
+        FitqInfo   info;
+        CHECK(parse_fitq(sp(f), f.size(), strict, &info).ok());
+        CHECK(info.gaps.size() == want.size() && info.payload_end == end);
+        for (size_t i = 0; i < want.size(); ++i) CHECK(info.gaps[i].begin == want[i].begin && info.gaps[i].end == want[i].end);
+        CHECK(parse_fitq(sp(f), f.size(), {}, &info).ok() && info.gaps.empty());
+        if (n > 1) {  // reversed insertion order: valid by default, never canonical
+            FitqBuilder rev;
+            for (size_t i = n; i-- > 0;) add(rev, i);
+            const auto g = rev.build();
+            CHECK(parse_fitq(sp(g), g.size(), {}, &info).ok());
+            CHECK(!parse_fitq(sp(g), g.size(), strict, &info).ok());
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -435,6 +634,11 @@ int main() {
     prop_corruption_never_crashes_and_accepts_only_sane();
     prop_injected_faults_reject();
     prop_fitq_packed_size_never_wraps();
+    prop_family_flavor_aware();
+    prop_packedrow_sizes_match_oracle();
+    prop_nested_duplicate_keys_rejected();
+    prop_raw_spans_match_text();
+    prop_strict_layout_matches_oracle();
 
     std::puts("prop_format: ALL PASS");
     return 0;

@@ -336,7 +336,13 @@ struct BundleInfo {
     Hash256      model_fp{};
 };
 
-// Reverse of armature::family_wire_id for the five built-in families ("" otherwise).
+// Flavor-aware reverse of armature::family_wire_id ("" for unassigned ids). The two engines' historical
+// ModelFamily numberings agree on 1 = inkling2 and 2 = qwen4 and DIVERGE after that:
+//   STATOR01: 3 = deepseek_v41, 4 = muse_glimmer, 5 = nemochonk
+//   DYNAMO01: 3 = muse_glimmer (4, 5 and above unassigned)
+std::string_view family_from_wire_id(BundleFlavor flavor, uint16_t wire) noexcept;
+
+// Source-compatible overload: the STATOR01 numbering (== armature::family_wire_id for the five built-ins).
 std::string_view family_from_wire_id(uint16_t wire) noexcept;
 
 // Per-flavor TokenizerKind byte -> armature tokenizers:: string ("" for 0 / unmapped values).
@@ -383,28 +389,62 @@ enum class FitqCode : uint8_t {
     Plain8 = 8, Int8Row = 9, Bf16 = 10, I64 = 11, SignBits = 12,
 };
 
-enum class FitqRecordKind : uint8_t { Unknown = 0, Packed = 1, Plain8 = 2, Int8Row = 3, Exact = 4, Signs = 5 };
+// PackedRow = FITQ "packedrow" (P31 row-streamed trellis: parts `streams` + `scale`, shape [R, d], d % 32 == 0).
+enum class FitqRecordKind : uint8_t { Unknown = 0, Packed = 1, Plain8 = 2, Int8Row = 3, Exact = 4, Signs = 5,
+                                      PackedRow = 6 };
 
-// Trellis code table (FITQ FORMAT.md §6.6): only the fields needed to validate record sizes.
+// Trellis code table (FITQ FORMAT.md §6.6). The first seven fields are the container-level constants that
+// record validation uses; the split-trellis geometry (coarse/fine rings, multipliers) is shared with the
+// kernels of dynamo / magneto (identical in both) so neither has to duplicate the table.
 struct FitqCodeSpec {
     FitqCode    code;
     const char* name;
     uint32_t    V;          // values per step (4)
     uint32_t    L;          // window bits
-    uint32_t    kS;         // bits per 4-value step
-    uint32_t    W;          // u32 words per 16x16 tile
+    uint32_t    kS;         // bits per 4-value step (kS_c + 4 * f_bits for split codes)
+    uint32_t    W;          // u32 words per 16x16 tile (W_c + W_f)
     int32_t     centre256;  // centre = centre256 / 256.0
+    // ---- split-trellis geometry (0 / false for the monolithic SyAv codes t2, t2p5, t3) ----
+    uint32_t    kS_c   = 0;      // coarse bits per step
+    uint32_t    f_bits = 0;      // fine bits per weight (2 / 3 / 4)
+    bool        is_q2  = false;  // t3p5 only (coarse_q2); t4/t5/t6 use coarse_q3
+    uint32_t    sc     = 0;      // coarse multiplier
+    uint32_t    delta  = 0;      // fine multiplier
+    uint32_t    W_c    = 0;      // coarse u32 words per 16x16 tile (== W for monolithic codes)
+    uint32_t    W_f    = 0;      // fine u32 words per 16x16 tile
+
+    constexpr bool   is_split() const noexcept { return f_bits > 0; }
+    constexpr double centre() const noexcept { return static_cast<double>(centre256) / 256.0; }
 };
 
 inline constexpr FitqCodeSpec kFitqCodeSpecs[7] = {
-    {FitqCode::T2,   "t2",   4, 32,  8, 16, 32347},
-    {FitqCode::T2p5, "t2p5", 4, 32, 10, 20, 32347},
-    {FitqCode::T3,   "t3",   4, 32, 12, 24, 32347},
-    {FitqCode::T3p5, "t3p5", 4, 24, 14, 28,  5376},
-    {FitqCode::T4,   "t4",   4, 32, 16, 32,  7296},
-    {FitqCode::T5,   "t5",   4, 32, 20, 40, 29312},
-    {FitqCode::T6,   "t6",   4, 32, 24, 48, 28800},
+    //                                                       kS_c f  q2     sc dl  W_c W_f
+    {FitqCode::T2,   "t2",   4, 32,  8, 16, 32347, 0, 0, false, 0, 0, 16,  0},
+    {FitqCode::T2p5, "t2p5", 4, 32, 10, 20, 32347, 0, 0, false, 0, 0, 20,  0},
+    {FitqCode::T3,   "t3",   4, 32, 12, 24, 32347, 0, 0, false, 0, 0, 24,  0},
+    {FitqCode::T3p5, "t3p5", 4, 24, 14, 28,  5376, 6, 2, true,  1, 4, 12, 16},
+    {FitqCode::T4,   "t4",   4, 32, 16, 32,  7296, 8, 2, false, 1, 4, 16, 16},
+    {FitqCode::T5,   "t5",   4, 32, 20, 40, 29312, 8, 3, false, 4, 7, 16, 24},
+    {FitqCode::T6,   "t6",   4, 32, 24, 48, 28800, 8, 4, false, 4, 3, 16, 32},
 };
+
+namespace detail {
+constexpr bool fitq_specs_consistent() noexcept {
+    for (uint32_t i = 0; i < 7; ++i) {
+        const FitqCodeSpec& s = kFitqCodeSpecs[i];
+        if (static_cast<uint32_t>(s.code) != i + 1 || s.V != 4 || s.W != s.W_c + s.W_f || s.L > 32) return false;
+        if (s.is_split()) {
+            if (s.kS != s.kS_c + 4 * s.f_bits || s.W_c != 2 * s.kS_c || s.W_f != 8 * s.f_bits) return false;
+            if (s.sc == 0 || s.delta == 0 || s.W != s.kS * 2) return false;
+        } else if (s.W != 2 * s.kS || s.W_c != s.W || s.W_f != 0 || s.kS_c != 0 || s.sc != 0 || s.delta != 0 ||
+                   s.is_q2) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+static_assert(detail::fitq_specs_consistent(), "FITQ code table internally inconsistent");
 
 constexpr const FitqCodeSpec* fitq_code_spec(FitqCode c) noexcept {
     const auto i = static_cast<uint32_t>(c);
@@ -415,6 +455,26 @@ constexpr FitqCode fitq_code_from_name(std::string_view name) noexcept {
         if (name == s.name) return s.code;
     }
     return FitqCode::Unknown;
+}
+
+// u32 words in one trellis ring of `nvals = 32 * m` values (a full 16x16 tile is nvals = 256 -> spec.W; a
+// packedrow tail ring is nvals = d % 256). Returns 0 for nvals == 0 or nvals % 32 != 0.
+constexpr uint32_t fitq_ring_words(const FitqCodeSpec& s, uint32_t nvals) noexcept {
+    if (nvals == 0 || (nvals % 32) != 0) return 0;
+    const uint64_t steps = nvals / s.V;
+    if (s.is_split()) {
+        const uint64_t wc = (steps * s.kS_c + 31) / 32;
+        const uint64_t wf = (static_cast<uint64_t>(nvals) * s.f_bits + 31) / 32;
+        return static_cast<uint32_t>(wc + wf);
+    }
+    return static_cast<uint32_t>((steps * s.kS + 31) / 32);
+}
+
+// u32 words in one `packedrow` row of width `d` (d % 32 == 0, else 0): full 256-value rings + one tail ring.
+constexpr uint64_t fitq_packedrow_stride_words(const FitqCodeSpec& s, uint32_t d) noexcept {
+    if (d == 0 || (d % 32) != 0) return 0;
+    const uint32_t tail = d % 256;
+    return static_cast<uint64_t>(d / 256) * s.W + (tail > 0 ? fitq_ring_words(s, tail) : 0);
 }
 
 struct FitqPartRec {
@@ -435,6 +495,11 @@ struct FitqRecord {
     float                    unit = 1.0f;
     uint32_t                 rot_in = 1, rot_out = 1;
     std::string              sign_in;
+    bool                     has_sign_in = false;         // packed / plain8: `sign_in` was a string (not null)
+    // packed / packedrow redundant code metadata (validated against the code table; zero otherwise):
+    std::string              effort;
+    double                   centre = 0.0;
+    uint32_t                 L = 0, kS = 0, V = 0;
     uint64_t                 signs_n = 0;
     uint32_t                 signs_block = 0;
     std::string              exact_dtype;
@@ -450,6 +515,7 @@ struct FitqMetaSummary {
     std::string snapshot, activation_route;
     std::string signature, weights_sha256;               // 64 lowercase hex (format-checked, hashes NOT recomputed)
     std::string model_type, model_config_sha256;
+    bool        model_type_from_config = false;  // model_type came from meta.model.config.model_type (fallback)
     std::string names_layers, names_experts, names_embedding, names_head;
     std::vector<std::string> source_files;
     bool        partial = false;
@@ -461,6 +527,35 @@ struct FitqMetaSummary {
 struct FitqParseOptions {
     bool allow_partial = false;  // meta.partial != null
     bool allow_overlap = false;  // tolerate overlapping part spans
+    // FORMAT.md §3.3 canonical layout (magneto's reader): visiting records by name and parts by name, every
+    // part offset must equal align64(previous part end) exactly (first = 0); skipped bytes are reported in
+    // FitqInfo::gaps so callers can verify they are zero. Implies !allow_overlap.
+    bool strict_layout = false;
+    // Recognize `packedrow` records (FitqRecordKind::PackedRow, hard errors when malformed). OFF by default:
+    // consumers whose kind switches predate PackedRow (dynamo) keep seeing `packedrow` as a forward-compat
+    // unknown record, exactly as before. magneto turns this on.
+    bool accept_packedrow = false;
+    // Refuse `packed` records with rot_in > 4096 or rot_out > 128 (engine kernel block limits).
+    bool enforce_engine_blocks = false;
+};
+
+// Half-open byte range [begin, end).
+struct JsonSpan {
+    uint64_t begin = 0, end = 0;
+    constexpr uint64_t size() const noexcept { return end - begin; }
+};
+
+// Raw header-JSON byte spans, as ABSOLUTE offsets into the `bytes` buffer handed to parse_fitq (i.e. they
+// already include the 16-byte prefix). They let callers hash the exact header bytes without a second scanner:
+//   weights_sha256 = SHA256('{"tensor_sha256":' + tensor_sha256_json + ',"tensors":' + tensors_json + '}')
+//   signature      = SHA256(json text with the 64 bytes at signature_hex zeroed to '0')
+struct FitqRawSpans {
+    JsonSpan json_text;           // trimmed header JSON (no trailing space padding): [16, 16 + json_len)
+    JsonSpan meta_json;           // value of root "meta"
+    JsonSpan tensors_json;        // value of root "tensors"
+    JsonSpan tensor_sha256_json;  // value of meta."tensor_sha256"
+    JsonSpan weights_sha256_hex;  // the 64 hex digits of meta."weights_sha256" (inside the quotes)
+    JsonSpan signature_hex;       // the 64 hex digits of meta."signature"      (inside the quotes)
 };
 
 struct FitqInfo {
@@ -469,10 +564,18 @@ struct FitqInfo {
     uint64_t                data_start   = 0;  // 16 + H
     uint64_t                payload_end  = 0;  // relative to data_start
     FitqMetaSummary         meta;
+    FitqRawSpans            raw;
     std::vector<FitqRecord> records;           // sorted by name
+    std::vector<JsonSpan>   gaps;              // strict_layout only: skipped payload ranges, relative to data_start
 
     const FitqRecord* find(std::string_view name) const noexcept;
 };
+
+// Locates the value of member `key` of the JSON object whose '{' is at text[obj_begin]. String / escape /
+// bracket aware; scans only (does not validate), so run it on text parse_fitq already accepted. Member keys
+// are compared after decoding simple and \uXXXX escapes. Returns false if the member is absent or the text is
+// truncated. On success `*out` is the value's [begin, end) range within `text`.
+bool find_json_member_span(std::string_view text, size_t obj_begin, std::string_view key, JsonSpan* out) noexcept;
 
 // Validates the 16-byte prefix against the true file size BEFORE any allocation:
 //   magic "FITQ", version == 1, 0 < H <= 128 MiB, (16 + H) % 64 == 0, 16 + H <= file_bytes.
@@ -482,8 +585,12 @@ Status parse_fitq_prefix(std::span<const uint8_t> bytes, uint64_t file_bytes, ui
 // present. Checks: minimal space padding, printable ASCII JSON, exactly {format,version,meta,tensors},
 // meta shape (names, signature/weights_sha256 hex, tensor_sha256 1:1), per-kind record part sizes,
 // 64 B part alignment, in-file / non-overlapping spans, 16 + H + payload_end == file_bytes, sign_in
-// cross-references. Unknown kinds/codes/dtypes/keys/parts yield `is_unknown` records (forward compat);
-// malformed KNOWN records are hard errors. Signature / SHA-256 values are not recomputed here.
+// cross-references. Known kinds: packed, plain8, int8row, exact, signs (+ packedrow when opts.accept_packedrow). Duplicate keys are
+// rejected at EVERY nesting depth (<= 128). Unknown kinds/codes/dtypes/keys/parts yield `is_unknown` records
+// (forward compat); malformed KNOWN records are hard errors. Signature / SHA-256 values are not recomputed
+// here; `FitqInfo::raw` exposes the exact header byte spans needed to recompute them.
+// Integers beyond 64 bits in free-form meta.model.config are accepted when the simdjson in use supports
+// `number_as_string` (>= 4.x); older simdjson releases fail the parse. Typed fields never accept them.
 Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const FitqParseOptions& opts,
                   FitqInfo* out);
 

@@ -34,15 +34,23 @@ Status desc_error(const std::string& msg) {
 
 } // namespace
 
-std::string_view family_from_wire_id(uint16_t wire) noexcept {
+std::string_view family_from_wire_id(BundleFlavor flavor, uint16_t wire) noexcept {
+    // 1 / 2 are shared; 3+ DIVERGE between the two engines' historical ModelFamily enums:
+    //   STATOR01: 3 = deepseek_v41, 4 = muse_glimmer, 5 = nemochonk
+    //   DYNAMO01: 3 = muse_glimmer  (4+ unassigned)
+    const bool stator = flavor == BundleFlavor::Stator;
     switch (wire) {
         case 1: return families::kInkling2;
         case 2: return families::kQwen4;
-        case 3: return families::kDeepSeekV41;
-        case 4: return families::kMuseGlimmer;
-        case 5: return families::kNemoChonk;
+        case 3: return stator ? families::kDeepSeekV41 : families::kMuseGlimmer;
+        case 4: return stator ? families::kMuseGlimmer : families::kUnknown;
+        case 5: return stator ? families::kNemoChonk : families::kUnknown;
         default: return families::kUnknown;
     }
+}
+
+std::string_view family_from_wire_id(uint16_t wire) noexcept {
+    return family_from_wire_id(BundleFlavor::Stator, wire);
 }
 
 std::string_view tokenizer_id(BundleFlavor flavor, uint8_t kind) noexcept {
@@ -129,7 +137,7 @@ Status decode_bundle_header(const BundleHeader& h, BundleInfo* out) {
                 return format_error("unwired_data_offset must be 0 when unwired_data_bytes == 0");
             }
             info.family_wire         = h.model_family;
-            info.family              = std::string(family_from_wire_id(h.model_family));
+            info.family              = std::string(family_from_wire_id(info.flavor, h.model_family));
             info.tokenizer_kind_raw  = h.tokenizer_kind;
             info.tokenizer           = std::string(tokenizer_id(info.flavor, h.tokenizer_kind));
             info.wired_data_offset   = h.data_offset;

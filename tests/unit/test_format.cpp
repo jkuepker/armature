@@ -110,16 +110,34 @@ void test_decode_v2_and_identity_mapping() {
         CHECK(tokenizer_id(f, 200).empty());
     }
     BundleInfo di, si;
-    CHECK(decode_bundle_header(make_header_v2(kDynamoMagic, 4, 4), &di).ok());
+    // DYNAMO01 family 3 = muse_glimmer; STATOR01 family 4 = muse_glimmer (flavor-aware identity).
+    CHECK(decode_bundle_header(make_header_v2(kDynamoMagic, 3, 4), &di).ok());
     CHECK(decode_bundle_header(make_header_v2(kStatorMagic, 4, 4), &si).ok());
-    CHECK(di.tokenizer == tokenizers::kHfBpeMuseGlimmer && di.family == families::kMuseGlimmer);
-    CHECK(si.tokenizer == tokenizers::kHfBpeDeepSeekV41);
+    CHECK(di.tokenizer == tokenizers::kHfBpeMuseGlimmer && di.family == families::kMuseGlimmer && di.family_wire == 3);
+    CHECK(si.tokenizer == tokenizers::kHfBpeDeepSeekV41 && si.family == families::kMuseGlimmer && si.family_wire == 4);
+    BundleInfo dd, sd;
+    CHECK(decode_bundle_header(make_header_v2(kDynamoMagic, 4, 4), &dd).ok() && dd.family.empty() && dd.family_wire == 4);
+    CHECK(decode_bundle_header(make_header_v2(kStatorMagic, 3, 4), &sd).ok() && sd.family == families::kDeepSeekV41);
 
     // Family wire ids round-trip with armature::family_wire_id; unknown ids keep the raw value.
     for (uint16_t w = 1; w <= 5; ++w) {
         CHECK(family_wire_id(family_from_wire_id(w)) == w);
+        CHECK(family_from_wire_id(w) == family_from_wire_id(BundleFlavor::Stator, w));  // 1-arg == Stator
+        CHECK(family_wire_id(family_from_wire_id(BundleFlavor::Stator, w)) == w);
     }
     CHECK(family_from_wire_id(0).empty() && family_from_wire_id(6).empty());
+    CHECK(family_from_wire_id(BundleFlavor::Stator, 1) == families::kInkling2);
+    CHECK(family_from_wire_id(BundleFlavor::Stator, 2) == families::kQwen4);
+    CHECK(family_from_wire_id(BundleFlavor::Stator, 3) == families::kDeepSeekV41);
+    CHECK(family_from_wire_id(BundleFlavor::Stator, 4) == families::kMuseGlimmer);
+    CHECK(family_from_wire_id(BundleFlavor::Stator, 5) == families::kNemoChonk);
+    CHECK(family_from_wire_id(BundleFlavor::Dynamo, 1) == families::kInkling2);
+    CHECK(family_from_wire_id(BundleFlavor::Dynamo, 2) == families::kQwen4);
+    CHECK(family_from_wire_id(BundleFlavor::Dynamo, 3) == families::kMuseGlimmer);
+    CHECK(family_from_wire_id(BundleFlavor::Dynamo, 4).empty() && family_from_wire_id(BundleFlavor::Dynamo, 5).empty());
+    for (BundleFlavor f : {BundleFlavor::Stator, BundleFlavor::Dynamo}) {
+        CHECK(family_from_wire_id(f, 0).empty() && family_from_wire_id(f, 6).empty() && family_from_wire_id(f, 0xFFFF).empty());
+    }
     BundleInfo ext;
     CHECK(decode_bundle_header(make_header_v2(kDynamoMagic, 0x8123, 250), &ext).ok());
     CHECK(ext.family.empty() && ext.family_wire == 0x8123 && ext.tokenizer.empty() && ext.tokenizer_kind_raw == 250);
@@ -657,9 +675,445 @@ void test_safetensors_semantic_rejections() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wave 3: magneto parity (PackedRow, record metadata, strict layout, deep duplicate keys, raw JSON spans)
+// ---------------------------------------------------------------------------------------------
+std::string trellis_json(const FitqCodeSpec& s) {
+    char centre[48];
+    std::snprintf(centre, sizeof centre, "%.8f", s.centre());  // centre256 / 256 has <= 8 decimals: exact
+    return "\"code\":\"" + std::string(s.name) + "\",\"effort\":\"e\",\"unit\":0.5,\"centre\":" + centre +
+           ",\"L\":" + std::to_string(s.L) + ",\"kS\":" + std::to_string(s.kS) + ",\"V\":4";
+}
+
+std::string packedrow_fields(const FitqCodeSpec& s, uint64_t r, uint64_t d) {
+    return "\"kind\":\"packedrow\",\"layer\":3,\"role\":\"lut\",\"shape\":[" + std::to_string(r) + "," +
+           std::to_string(d) + "]," + trellis_json(s);
+}
+
+std::string packed_fields(const FitqCodeSpec& s, uint64_t n, uint64_t k, uint64_t rot_in, uint64_t rot_out,
+                          const std::string& sign_in) {
+    return "\"kind\":\"packed\",\"layer\":0,\"role\":\"x\",\"shape\":[" + std::to_string(n) + "," + std::to_string(k) +
+           "]," + trellis_json(s) + ",\"rot_in\":" + std::to_string(rot_in) + ",\"rot_out\":" +
+           std::to_string(rot_out) + ",\"sign_in\":" + (sign_in.empty() ? "null" : "\"" + sign_in + "\"");
+}
+
+FitqParseOptions pr_opts() {  // the Wave 3 default for these helpers: packedrow recognized
+    FitqParseOptions o;
+    o.accept_packedrow = true;
+    return o;
+}
+
+bool fitq_ok(const FitqBuilder& b, const std::string& text, const FitqParseOptions& o = pr_opts(), FitqInfo* out = nullptr) {
+    const auto f = b.build(text);
+    FitqInfo   tmp;
+    return parse_fitq(sp(f), f.size(), o, out ? out : &tmp).ok();
+}
+
+void test_fitq_code_table_and_ring_words() {
+    CHECK(kFitqCodeSpecs[0].W_c == 16 && !kFitqCodeSpecs[0].is_split());
+    CHECK(kFitqCodeSpecs[3].is_q2 && kFitqCodeSpecs[3].kS_c == 6 && kFitqCodeSpecs[3].f_bits == 2 &&
+          kFitqCodeSpecs[3].sc == 1 && kFitqCodeSpecs[3].delta == 4 && kFitqCodeSpecs[3].W_c == 12 &&
+          kFitqCodeSpecs[3].W_f == 16);
+    CHECK(kFitqCodeSpecs[4].kS_c == 8 && kFitqCodeSpecs[4].f_bits == 2 && !kFitqCodeSpecs[4].is_q2);
+    CHECK(kFitqCodeSpecs[5].f_bits == 3 && kFitqCodeSpecs[5].sc == 4 && kFitqCodeSpecs[5].delta == 7 &&
+          kFitqCodeSpecs[5].W_f == 24);
+    CHECK(kFitqCodeSpecs[6].f_bits == 4 && kFitqCodeSpecs[6].sc == 4 && kFitqCodeSpecs[6].delta == 3 &&
+          kFitqCodeSpecs[6].W_f == 32);
+    CHECK(kFitqCodeSpecs[4].centre() == 7296.0 / 256.0);
+    for (const auto& s : kFitqCodeSpecs) {
+        CHECK(fitq_ring_words(s, 256) == s.W);
+        CHECK(fitq_ring_words(s, 0) == 0 && fitq_ring_words(s, 33) == 0);
+        CHECK(fitq_packedrow_stride_words(s, 0) == 0 && fitq_packedrow_stride_words(s, 48 + 1) == 0);
+        CHECK(fitq_packedrow_stride_words(s, 256) == s.W && fitq_packedrow_stride_words(s, 512) == 2 * s.W);
+        CHECK(fitq_packedrow_stride_words(s, 288) == s.W + fitq_ring_words(s, 32));
+    }
+    CHECK(fitq_ring_words(kFitqCodeSpecs[0], 64) == 4 && fitq_packedrow_stride_words(kFitqCodeSpecs[0], 288) == 18);
+    CHECK(fitq_packedrow_stride_words(kFitqCodeSpecs[4], 288) == 36);
+    CHECK(fitq_packedrow_stride_words(kFitqCodeSpecs[3], 288) == 32);
+}
+
+void test_fitq_packedrow() {
+    for (const auto& s : kFitqCodeSpecs) {
+        for (uint64_t d : {uint64_t{32}, uint64_t{64}, uint64_t{256}, uint64_t{288}, uint64_t{544}}) {
+            const uint64_t r       = 3;
+            const uint64_t streams = r * fitq_packedrow_stride_words(s, static_cast<uint32_t>(d)) * 4;
+            FitqBuilder    b;
+            b.add("lut", packedrow_fields(s, r, d), {{"scale", 2 * r}, {"streams", streams}});
+            FitqInfo info;
+            CHECK(fitq_ok(b, b.header_text(), pr_opts(), &info));
+            // Without opt-in, packedrow stays a forward-compat unknown record (dynamo-compatible default).
+            {
+                FitqInfo legacy;
+                CHECK(fitq_ok(b, b.header_text(), {}, &legacy));
+                CHECK(legacy.records[0].is_unknown && legacy.records[0].kind == FitqRecordKind::Unknown &&
+                      legacy.records[0].unknown_reason.find("packedrow") != std::string::npos);
+            }
+            const FitqRecord* rec = info.find("lut");
+            CHECK(rec && rec->kind == FitqRecordKind::PackedRow && rec->code == s.code && !rec->is_unknown);
+            CHECK(rec->shape.size() == 2 && rec->shape[0] == r && rec->shape[1] == d);
+            CHECK(rec->unit == 0.5f && rec->effort == "e" && rec->centre == s.centre());
+            CHECK(rec->L == s.L && rec->kS == s.kS && rec->V == 4 && rec->layer == 3 && rec->role == "lut");
+            CHECK(rec->rot_in == 0 && rec->rot_out == 0 && !rec->has_sign_in);
+            CHECK(rec->primary >= 0 && rec->parts[static_cast<size_t>(rec->primary)].name == "streams");
+            CHECK(rec->s_row >= 0 && rec->parts[static_cast<size_t>(rec->s_row)].name == "scale");
+            CHECK(rec->out_signs == -1);
+
+            FitqBuilder bad_streams;
+            bad_streams.add("lut", packedrow_fields(s, r, d), {{"scale", 2 * r}, {"streams", streams + 4}});
+            CHECK(!fitq_ok(bad_streams, bad_streams.header_text()));
+            FitqBuilder bad_scale;
+            bad_scale.add("lut", packedrow_fields(s, r, d), {{"scale", 2 * r + 2}, {"streams", streams}});
+            CHECK(!fitq_ok(bad_scale, bad_scale.header_text()));
+            FitqBuilder missing;
+            missing.add("lut", packedrow_fields(s, r, d), {{"streams", streams}});
+            CHECK(!fitq_ok(missing, missing.header_text()));
+        }
+    }
+    const FitqCodeSpec& t2 = kFitqCodeSpecs[0];
+    auto reject = [&](const std::string& fields, uint64_t scale = 6, uint64_t streams = 48) {
+        FitqBuilder b;
+        b.add("lut", fields, {{"scale", scale}, {"streams", streams}});
+        CHECK(!fitq_ok(b, b.header_text()));
+    };
+    auto unknown = [&](const std::string& fields, std::vector<std::pair<std::string, uint64_t>> parts) {
+        FitqBuilder b;
+        b.add("lut", fields, parts);
+        FitqInfo i;
+        CHECK(fitq_ok(b, b.header_text(), pr_opts(), &i));
+        CHECK(i.records.size() == 1 && i.records[0].is_unknown && i.records[0].kind == FitqRecordKind::Unknown);
+    };
+    // Control: R=3, d=64, t2 -> stride 4 -> streams 48, scale 6.
+    {
+        FitqBuilder b;
+        b.add("lut", packedrow_fields(t2, 3, 64), {{"scale", 6}, {"streams", 48}});
+        CHECK(fitq_ok(b, b.header_text()));
+    }
+    reject(packedrow_fields(t2, 3, 48));  // d % 32 != 0
+    reject(packedrow_fields(t2, 3, 0), 6, 64);
+    reject(packedrow_fields(t2, 0, 64), 64, 64);
+    reject("\"kind\":\"packedrow\",\"layer\":0,\"role\":\"x\",\"shape\":[3],"  + trellis_json(t2));
+    reject("\"kind\":\"packedrow\",\"layer\":0,\"role\":\"x\",\"shape\":[3,64,1]," + trellis_json(t2));
+    {
+        std::string f = packedrow_fields(t2, 3, 64);
+        auto        sub = [&](const std::string& from, const std::string& to) {
+            std::string g = f;
+            const auto  p = g.find(from);
+            CHECK(p != std::string::npos);
+            g.replace(p, from.size(), to);
+            return g;
+        };
+        reject(sub("\"unit\":0.5", "\"unit\":1"));              // integer-typed unit
+        reject(sub("\"unit\":0.5", "\"unit\":0.1"));            // not an exact fp32
+        reject(sub("\"unit\":0.5", "\"unit\":-0.5"));
+        reject(sub("\"centre\":126.35546875", "\"centre\":126.5"));
+        reject(sub("\"L\":32", "\"L\":31"));
+        reject(sub("\"kS\":8", "\"kS\":9"));
+        reject(sub("\"V\":4", "\"V\":3"));
+        reject(sub("\"effort\":\"e\",", ""));                    // missing effort
+        reject(sub("\"effort\":\"e\"", "\"effort\":5"));
+        reject(sub("\"code\":\"t2\"", "\"code\":5"));            // code not a string
+        // Forward-compat: extra key / extra part / unknown code => unknown record, not an error.
+        unknown(f + ",\"rot_in\":1", {{"scale", 6}, {"streams", 48}});
+        unknown(f, {{"extra", 64}, {"scale", 6}, {"streams", 48}});
+        unknown(sub("\"code\":\"t2\"", "\"code\":\"t9\""), {{"scale", 6}, {"streams", 48}});
+    }
+}
+
+void test_fitq_record_metadata_fields() {
+    const FitqBuilder b = make_fitq_all_kinds();
+    const auto        f = b.build();
+    FitqInfo          info;
+    CHECK(parse_fitq(sp(f), f.size(), {}, &info).ok());
+    const FitqRecord* p = info.find("p");
+    CHECK(p && p->effort == "e" && p->centre == 32347.0 / 256.0 && p->L == 32 && p->kS == 8 && p->V == 4);
+    CHECK(!p->has_sign_in && p->sign_in.empty());
+    const FitqRecord* w = info.find("w");
+    CHECK(w && w->has_sign_in && w->sign_in == "sg" && w->effort.empty() && w->L == 0 && w->kS == 0 && w->V == 0);
+    CHECK(info.find("emb")->effort.empty() && info.find("q")->L == 0);
+}
+
+void test_fitq_enforce_engine_blocks() {
+    const FitqCodeSpec& t2 = kFitqCodeSpecs[0];
+    FitqParseOptions    eng;
+    eng.enforce_engine_blocks = true;
+    {   // rot_in = 8192 > 4096
+        FitqBuilder b;
+        b.add("sg", "\"kind\":\"signs\",\"layer\":-1,\"role\":\"x\",\"shape\":[8192],\"n\":8192,\"block\":8192", {{"bits", 1024}});
+        b.add("w", packed_fields(t2, 16, 8192, 8192, 1, "sg"), {{"streams", 512 * 16 * 4}, {"s_row", 32}});
+        CHECK(fitq_ok(b, b.header_text()));
+        CHECK(!fitq_ok(b, b.header_text(), eng));
+        CHECK(fitq_ok(b, b.header_text(), {}));
+    }
+    {   // rot_out = 256 > 128
+        FitqBuilder b;
+        b.add("w", packed_fields(t2, 256, 16, 1, 256, ""), {{"streams", 16 * 1 * 16 * 4}, {"s_row", 512}, {"out_signs", 32}});
+        CHECK(fitq_ok(b, b.header_text()));
+        CHECK(!fitq_ok(b, b.header_text(), eng));
+    }
+    {   // within limits stays accepted
+        FitqBuilder b;
+        b.add("sg", "\"kind\":\"signs\",\"layer\":-1,\"role\":\"x\",\"shape\":[4096],\"n\":4096,\"block\":4096", {{"bits", 512}});
+        b.add("w", packed_fields(t2, 128, 4096, 4096, 128, "sg"),
+              {{"streams", 8 * 256 * 16 * 4}, {"s_row", 256}, {"out_signs", 16}});
+        CHECK(fitq_ok(b, b.header_text(), eng));
+    }
+}
+
+void test_fitq_strict_layout() {
+    const FitqCodeSpec& t2 = kFitqCodeSpecs[0];
+    const std::string   ex = "\"kind\":\"exact\",\"layer\":0,\"role\":\"r\",\"shape\":[";
+    auto make = [&](const std::vector<int>& order) {
+        FitqBuilder b;
+        for (int i : order) {
+            if (i == 0) b.add("a", ex + "10],\"dtype\":\"U8\"", {{"data", 10}});
+            if (i == 1) b.add("b", packedrow_fields(t2, 2, 32), {{"scale", 4}, {"streams", 16}});
+            if (i == 2) b.add("c", ex + "3],\"dtype\":\"U8\"", {{"data", 3}});
+        }
+        return b;
+    };
+    FitqParseOptions strict = pr_opts();
+    strict.strict_layout    = true;
+    {
+        FitqBuilder b = make({0, 1, 2});  // a:[0,10) b.scale:[64,4) b.streams:[128,16) c:[192,3)
+        FitqInfo    info;
+        CHECK(fitq_ok(b, b.header_text(), strict, &info));
+        CHECK(info.gaps.size() == 3);
+        CHECK(info.gaps[0].begin == 10 && info.gaps[0].end == 64);
+        CHECK(info.gaps[1].begin == 68 && info.gaps[1].end == 128);
+        CHECK(info.gaps[2].begin == 144 && info.gaps[2].end == 192);
+        CHECK(info.payload_end == 195);
+        FitqInfo plain;
+        CHECK(fitq_ok(b, b.header_text(), pr_opts(), &plain) && plain.gaps.empty());
+        // allow_overlap does not weaken strict_layout: a genuinely overlapping image is rejected.
+        FitqBuilder ov;
+        ov.add("a", ex + "64],\"dtype\":\"U8\"", {{"data", 64}});
+        ov.add("b", ex + "64],\"dtype\":\"U8\"", {{"data", 64}});
+        std::string ot = ov.header_text();
+        ot.replace(ot.rfind("\"data\":[64,64]"), 14, "\"data\":[0,64] ");
+        ov.max_end = 64;
+        strict.allow_overlap = true;
+        CHECK(!fitq_ok(ov, ot, strict));
+        FitqParseOptions loose = pr_opts();
+        loose.allow_overlap    = true;
+        CHECK(fitq_ok(ov, ot, loose));
+        strict.allow_overlap = false;
+    }
+    {   // Insertion (== offset) order differs from name order: default accepts, strict rejects.
+        FitqBuilder b = make({2, 1, 0});
+        CHECK(fitq_ok(b, b.header_text()));
+        CHECK(!fitq_ok(b, b.header_text(), strict));
+    }
+    {   // An extra 64 B hole before the last part.
+        FitqBuilder b = make({0, 1, 2});
+        std::string t = b.header_text();
+        const auto  p = t.find("\"data\":[192,3]");
+        CHECK(p != std::string::npos);
+        t.replace(p, 14, "\"data\":[256,3]");
+        b.max_end = 259;
+        CHECK(fitq_ok(b, t));
+        CHECK(!fitq_ok(b, t, strict));
+    }
+    {   // A lone record starting at offset 0 has no gaps.
+        FitqBuilder b;
+        b.add("a", ex + "10],\"dtype\":\"U8\"", {{"data", 10}});
+        FitqInfo info;
+        CHECK(fitq_ok(b, b.header_text(), strict, &info) && info.gaps.empty());
+    }
+}
+
+void test_fitq_nested_duplicate_keys() {
+    const FitqBuilder b = make_fitq_all_kinds();
+    auto accepts = [&](const std::string& extra) { return fitq_ok(b, b.header_text(extra)); };
+    CHECK(accepts(",\"model\":{\"model_type\":\"m\",\"config\":{\"a\":1}}"));
+    CHECK(!accepts(",\"model\":{\"model_type\":\"m\",\"model_type\":\"n\"}"));
+    CHECK(!accepts(",\"model\":{\"config\":{\"a\":1,\"a\":2}}"));
+    CHECK(!accepts(",\"model\":{\"config\":{\"l\":[{\"a\":1,\"a\":2}]}}"));
+    CHECK(accepts(",\"model\":{\"config\":{\"l\":[{\"a\":1},{\"a\":2}]}}"));
+    CHECK(!accepts(",\"model\":{\"config_sha256\":\"x\",\"config_sha256\":\"x\"}"));
+    CHECK(!accepts(",\"model\":{},\"model\":{}"));
+    // meta.names: duplicate with the count still 4 / duplicate of an unknown extra key.
+    {
+        std::string t = b.header_text();
+        const std::string names = "\"names\":{\"layers\":\"l\",\"experts\":\"e\",\"embedding\":\"emb\",\"head\":\"h\"}";
+        const auto        p     = t.find(names);
+        CHECK(p != std::string::npos);
+        std::string t2 = t;
+        t2.replace(p, names.size(), "\"names\":{\"layers\":\"l\",\"layers\":\"l\",\"embedding\":\"emb\",\"head\":\"h\"}");
+        CHECK(!fitq_ok(b, t2));
+        CHECK(fitq_ok(b, t));
+    }
+    // Drafter (+ target) and the 1:1 tensor_sha256 map.
+    const std::string tgt = "{\"model_type\":\"m\",\"config_sha256\":\"" + hex64('f') + "\"}";
+    CHECK(accepts(",\"drafter\":{\"target\":" + tgt + "}"));
+    CHECK(!accepts(",\"drafter\":{\"target\":" + tgt + ",\"target\":" + tgt + "}"));
+    CHECK(!accepts(",\"drafter\":{\"target\":{\"model_type\":\"m\",\"config_sha256\":\"" + hex64('f') +
+                   "\",\"config_sha256\":\"" + hex64('f') + "\"}}"));
+    {
+        std::string t = b.header_text();
+        const auto  p = t.find("\"emb\":\"" + hex64('b') + "\"");
+        CHECK(p != std::string::npos);
+        t.insert(p, "\"emb\":\"" + hex64('b') + "\",");
+        CHECK(!fitq_ok(b, t));  // duplicate key in meta.tensor_sha256
+    }
+    // A forward-compat (unknown) record is still deep-checked: duplicate inside an unrecognized nested value.
+    {
+        FitqBuilder u;
+        u.add("x", "\"kind\":\"future\",\"layer\":0,\"role\":\"r\",\"shape\":[1],\"zz\":{\"a\":1,\"b\":{\"c\":[1]}}", {{"data", 1}});
+        FitqInfo i;
+        CHECK(fitq_ok(u, u.header_text(), {}, &i) && i.records[0].is_unknown);
+        FitqBuilder v;
+        v.add("x", "\"kind\":\"future\",\"layer\":0,\"role\":\"r\",\"shape\":[1],\"zz\":{\"a\":1,\"b\":{\"c\":[1],\"c\":[2]}}", {{"data", 1}});
+        CHECK(!fitq_ok(v, v.header_text()));
+    }
+    // Excessive nesting is rejected (bounded recursion).
+    {
+        std::string deep;
+        for (int i = 0; i < 200; ++i) deep += "[";
+        for (int i = 0; i < 200; ++i) deep += "]";
+        CHECK(!accepts(",\"model\":{\"config\":{\"d\":" + deep + "}}"));
+        std::string ok;
+        for (int i = 0; i < 20; ++i) ok += "[";
+        for (int i = 0; i < 20; ++i) ok += "]";
+        CHECK(accepts(",\"model\":{\"config\":{\"d\":" + ok + "}}"));
+    }
+}
+
+void test_fitq_model_type_source() {
+    const FitqBuilder b = make_fitq_all_kinds();
+    FitqInfo          i;
+    CHECK(fitq_ok(b, b.header_text(), {}, &i) && i.meta.model_type.empty() && !i.meta.model_type_from_config);
+    CHECK(fitq_ok(b, b.header_text(",\"model\":{\"model_type\":\"yy\",\"config\":{\"model_type\":\"zz\"}}"), {}, &i));
+    CHECK(i.meta.model_type == "yy" && !i.meta.model_type_from_config);
+    CHECK(fitq_ok(b, b.header_text(",\"model\":{\"config\":{\"model_type\":\"zz\"}}"), {}, &i));
+    CHECK(i.meta.model_type == "zz" && i.meta.model_type_from_config);
+}
+
+void test_find_json_member_span() {
+    const std::string t = R"({"a":1,"b" : {"c":"}"} ,"d":[1,{"e":2}],"f\"g":true,"h":null,"i":"x\\","j":12 ,"k":"{[" })";
+    auto get = [&](std::string_view key, size_t at = 0) -> std::string {
+        JsonSpan s;
+        if (!find_json_member_span(t, at, key, &s)) return "<none>";
+        return t.substr(s.begin, s.size());
+    };
+    CHECK(get("a") == "1");
+    CHECK(get("b") == "{\"c\":\"}\"}");
+    CHECK(get("d") == "[1,{\"e\":2}]");
+    CHECK(get("f\"g") == "true");
+    CHECK(get("h") == "null");
+    CHECK(get("i") == "\"x\\\\\"");
+    CHECK(get("j") == "12");
+    CHECK(get("k") == "\"{[\"");
+    CHECK(get("zz") == "<none>" && get("c") == "<none>" && get("e") == "<none>");
+    // nested lookup from the value's own '{'
+    {
+        JsonSpan b;
+        CHECK(find_json_member_span(t, 0, "b", &b));
+        JsonSpan c;
+        CHECK(find_json_member_span(t, b.begin, "c", &c) && t.substr(c.begin, c.size()) == "\"}\"");
+    }
+    // Escaped key spellings are decoded (\u0061 == a; \/ ; surrogate pair).
+    const std::string e = R"({"\u0061x":7,"p\/q":8,"\ud83d\ude00":9})";
+    JsonSpan          s;
+    CHECK(find_json_member_span(e, 0, "ax", &s) && e.substr(s.begin, s.size()) == "7");
+    CHECK(find_json_member_span(e, 0, "p/q", &s) && e.substr(s.begin, s.size()) == "8");
+    CHECK(find_json_member_span(e, 0, "\xF0\x9F\x98\x80", &s) && e.substr(s.begin, s.size()) == "9");
+    CHECK(!find_json_member_span(e, 0, "\\u0061x", &s));
+    // Degenerate inputs fail closed.
+    CHECK(!find_json_member_span(t, 1, "a", &s));                  // not at '{'
+    CHECK(!find_json_member_span(t, t.size(), "a", &s));
+    CHECK(!find_json_member_span("{\"a\":{\"b\":", 0, "a", &s));   // truncated value
+    CHECK(!find_json_member_span("{\"a\":1", 0, "b", &s));
+    CHECK(!find_json_member_span("{\"a\"", 0, "a", &s));
+    CHECK(!find_json_member_span("{\"a\":1}", 0, "a", nullptr));
+    CHECK(!find_json_member_span("{}", 0, "a", &s));
+}
+
+void test_fitq_raw_spans() {
+    const FitqBuilder b = make_fitq_all_kinds();
+    auto check_spans = [&](const std::string& text, const std::string& tensors_marker) {
+        const auto f = b.build(text);
+        FitqInfo   info;
+        Status     st = parse_fitq(sp(f), f.size(), {}, &info);
+        if (!st.ok()) std::fprintf(stderr, "parse_fitq: %s\n", st.message.c_str());
+        CHECK(st.ok());
+        auto slice = [&](JsonSpan s) {
+            CHECK(s.begin <= s.end && s.end <= f.size());
+            return std::string(reinterpret_cast<const char*>(f.data()) + s.begin, static_cast<size_t>(s.size()));
+        };
+        CHECK(slice(info.raw.json_text) == text && info.raw.json_text.begin == 16);
+        const size_t tp = text.rfind(tensors_marker);
+        CHECK(tp != std::string::npos);
+        CHECK(slice(info.raw.tensors_json) == text.substr(tp + tensors_marker.size(), text.size() - 1 - (tp + tensors_marker.size())));
+        const std::string mk = "\"meta\":";
+        const size_t      mp = text.find(mk);
+        CHECK(slice(info.raw.meta_json) == text.substr(mp + mk.size(), tp - 1 - (mp + mk.size())));
+        const std::string sk = "\"tensor_sha256\":";
+        const size_t      sp0 = text.find(sk, mp);
+        const size_t      se  = text.find(",\"weights_sha256\":", sp0);
+        CHECK(slice(info.raw.tensor_sha256_json) == text.substr(sp0 + sk.size(), se - (sp0 + sk.size())));
+        CHECK(slice(info.raw.weights_sha256_hex) == hex64('c') && slice(info.raw.signature_hex) == hex64('d'));
+        CHECK(info.meta.weights_sha256 == hex64('c') && info.meta.signature == hex64('d'));
+        // The spans reproduce the weights_sha256 preimage and the signature-zeroed text.
+        const std::string pre = "{\"tensor_sha256\":" + slice(info.raw.tensor_sha256_json) + ",\"tensors\":" +
+                                slice(info.raw.tensors_json) + "}";
+        CHECK(pre.find("\"tensor_sha256\":{") == 1 && pre.back() == '}');
+    };
+    check_spans(b.header_text(), "\"tensors\":");
+    // Decoys before the real members: braces / quotes / escaped backslash / member names inside strings.
+    {
+        std::string t = b.header_text();
+        const auto  p = t.find("\"meta\":{");
+        t.insert(p + 8, "\"snapshot\":\"x\\\"}{,\\\"tensors\\\":[1]\\\\\",\"model\":{\"config\":{\"a\":[{\"b\":\"}\"}],\"c\":1.5e3}},");
+        check_spans(t, "\"tensors\":");
+    }
+    // Escape-spelled member key.
+    {
+        std::string t = b.header_text();
+        const auto  p = t.rfind("\"tensors\":");
+        t.replace(p, 10, "\"\\u0074ensors\":");
+        check_spans(t, "\"\\u0074ensors\":");
+    }
+    // Escaped hex digits in signature are refused (the span would not be 64 raw bytes).
+    {
+        std::string t = b.header_text();
+        const auto  p = t.find("\"signature\":\"d");
+        CHECK(p != std::string::npos);
+        t.replace(p + 13, 1, "\\u0064");
+        CHECK(!fitq_ok(b, t));
+    }
+    // The `"signature":"` marker must occur exactly once, at meta.signature (both consumers zero the bytes after it).
+    {
+        CHECK(!fitq_ok(b, b.header_text(",\"model\":{\"signature\":\"x\"}")));  // nested second marker
+        std::string t = b.header_text();
+        const auto  p = t.find("\"signature\":\"");
+        CHECK(p != std::string::npos);
+        t.replace(p, 13, "\"signature\": \"");                                  // whitespace: marker absent
+        CHECK(!fitq_ok(b, t));
+        std::string u = b.header_text();
+        u.replace(u.find("\"signature\""), 11, "\"\\u0073ignature\"");           // escape-spelled key: marker absent
+        CHECK(!fitq_ok(b, u));
+    }
+    // Spans survive trailing padding: json_text excludes it.
+    {
+        const auto f = b.build();
+        FitqInfo   info;
+        CHECK(parse_fitq(sp(f), f.size(), {}, &info).ok());
+        CHECK(info.raw.json_text.end <= info.data_start && info.raw.json_text.end == 16 + b.header_text().size());
+    }
+}
+
 } // namespace
 
 int main() {
+    test_fitq_code_table_and_ring_words();
+    test_fitq_packedrow();
+    test_fitq_record_metadata_fields();
+    test_fitq_enforce_engine_blocks();
+    test_fitq_strict_layout();
+    test_fitq_nested_duplicate_keys();
+    test_fitq_model_type_source();
+    test_find_json_member_span();
+    test_fitq_raw_spans();
     test_frozen_layout();
     test_decode_v1();
     test_decode_v2_and_identity_mapping();

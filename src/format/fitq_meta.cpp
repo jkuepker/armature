@@ -95,9 +95,163 @@ bool keys_unique(const simdjson::dom::object& o) {
     return true;
 }
 
+// Recursive duplicate-key rejection over the WHOLE document (meta.model, meta.names, meta.drafter,
+// meta.tensor_sha256, tensors.*, ...), bounded to the same nesting depth as the magneto reference reader.
+constexpr int kMaxJsonDepth = 128;
+
+enum class DeepCheck { Ok, Duplicate, TooDeep };
+
+DeepCheck deep_check(const element& e, int depth, std::string* dup_key) {
+    if (depth > kMaxJsonDepth) return DeepCheck::TooDeep;
+    if (e.type() == ET::OBJECT) {
+        simdjson::dom::object o;
+        if (e.get_object().get(o) != simdjson::SUCCESS) return DeepCheck::Ok;
+        std::unordered_set<std::string_view> seen;
+        seen.reserve(o.size() * 2 + 1);
+        for (auto f : o) {
+            if (!seen.insert(f.key).second) {
+                dup_key->assign(f.key);
+                return DeepCheck::Duplicate;
+            }
+            const DeepCheck r = deep_check(f.value, depth + 1, dup_key);
+            if (r != DeepCheck::Ok) return r;
+        }
+    } else if (e.type() == ET::ARRAY) {
+        simdjson::dom::array a;
+        if (e.get_array().get(a) != simdjson::SUCCESS) return DeepCheck::Ok;
+        for (auto x : a) {
+            const DeepCheck r = deep_check(x, depth + 1, dup_key);
+            if (r != DeepCheck::Ok) return r;
+        }
+    }
+    return DeepCheck::Ok;
+}
+
+// ---- raw JSON span scanner (string / escape / bracket aware; scans only, never validates) -----------
+size_t json_skip_ws(std::string_view t, size_t i) noexcept {
+    while (i < t.size() && (t[i] == ' ' || t[i] == '\t' || t[i] == '\r' || t[i] == '\n')) ++i;
+    return i;
+}
+
+// `i` at the opening quote; returns the index one past the closing quote (npos on truncation).
+size_t json_skip_string(std::string_view t, size_t i) noexcept {
+    for (++i; i < t.size(); ++i) {
+        if (t[i] == '\\') ++i;
+        else if (t[i] == '"') return i + 1;
+    }
+    return std::string_view::npos;
+}
+
+// `i` at the first byte of a value; returns the index one past it (npos on truncation).
+size_t json_skip_value(std::string_view t, size_t i) noexcept {
+    if (i >= t.size()) return std::string_view::npos;
+    if (t[i] == '"') return json_skip_string(t, i);
+    if (t[i] == '{' || t[i] == '[') {
+        size_t depth = 0;
+        while (i < t.size()) {
+            const char c = t[i];
+            if (c == '"') {
+                i = json_skip_string(t, i);
+                if (i == std::string_view::npos) return i;
+                continue;
+            }
+            if (c == '{' || c == '[') ++depth;
+            if ((c == '}' || c == ']') && --depth == 0) return i + 1;
+            ++i;
+        }
+        return std::string_view::npos;
+    }
+    // number / true / false / null
+    while (i < t.size() && t[i] != ',' && t[i] != '}' && t[i] != ']' && t[i] != ' ' && t[i] != '\t' &&
+           t[i] != '\r' && t[i] != '\n') {
+        ++i;
+    }
+    return i;
+}
+
+int hex_digit(char c) noexcept {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+void append_utf8(std::string* out, uint32_t cp) {
+    if (cp <= 0x7F) {
+        out->push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out->push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out->push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        out->push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        out->push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out->push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+bool read_hex4(std::string_view s, size_t p, uint32_t* v) noexcept {
+    if (p + 4 > s.size()) return false;
+    uint32_t r = 0;
+    for (size_t i = 0; i < 4; ++i) {
+        const int d = hex_digit(s[p + i]);
+        if (d < 0) return false;
+        r = (r << 4) | static_cast<uint32_t>(d);
+    }
+    *v = r;
+    return true;
+}
+
+// Raw (still escaped) key text vs the logical key. Fast path when no escapes are present.
+bool raw_key_equals(std::string_view raw, std::string_view key) {
+    if (raw.find('\\') == std::string_view::npos) return raw == key;
+    std::string dec;
+    for (size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] != '\\') {
+            dec.push_back(raw[i]);
+            continue;
+        }
+        if (++i >= raw.size()) return false;
+        switch (raw[i]) {
+            case '"':  dec.push_back('"'); break;
+            case '\\': dec.push_back('\\'); break;
+            case '/':  dec.push_back('/'); break;
+            case 'b':  dec.push_back('\b'); break;
+            case 'f':  dec.push_back('\f'); break;
+            case 'n':  dec.push_back('\n'); break;
+            case 'r':  dec.push_back('\r'); break;
+            case 't':  dec.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = 0;
+                if (!read_hex4(raw, i + 1, &cp)) return false;
+                i += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    uint32_t lo = 0;
+                    if (i + 2 >= raw.size() || raw[i + 1] != '\\' || raw[i + 2] != 'u' ||
+                        !read_hex4(raw, i + 3, &lo) || lo < 0xDC00 || lo > 0xDFFF) {
+                        return false;
+                    }
+                    i += 6;
+                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
+                }
+                append_utf8(&dec, cp);
+                break;
+            }
+            default: return false;
+        }
+    }
+    return dec == key;
+}
+
 // Parses one tensor record. Forward-compat deviations mark the record unknown (§11.1); malformed known
 // records are hard errors.
-Status parse_record(const std::string& name, const element& jrec_el, FitqRecord* rec) {
+Status parse_record(const std::string& name, const element& jrec_el, const FitqParseOptions& opts, FitqRecord* rec) {
     auto bad = [&](const std::string& msg) { return fq_error("'" + name + "': " + msg); };
     simdjson::dom::object jrec;
     if (jrec_el.get_object().get(jrec) != simdjson::SUCCESS) return bad("record is not an object");
@@ -198,6 +352,7 @@ Status parse_record(const std::string& name, const element& jrec_el, FitqRecord*
             return bad("invalid rot_in / rot_out");
         }
         const bool has_sign = (jsi.type() == ET::STRING);
+        rec->has_sign_in    = has_sign;
         if (has_sign) as_string(jsi, &rec->sign_in);
         if ((rec->rot_in > 1) != has_sign) return bad("sign_in / rot_in mismatch");
         if (rec->sign_in.size() >= kNameMax) return bad("sign_in name too long");
@@ -218,40 +373,57 @@ Status parse_record(const std::string& name, const element& jrec_el, FitqRecord*
                (rec->shape[1] % 16) == 0;
     };
 
+    // effort / unit / centre / L / kS / V of a trellis record (packed, packedrow): types, exact-fp32 unit, and
+    // the redundant constants must equal the code table.
+    auto parse_trellis_meta = [&](const FitqCodeSpec* sp) -> Status {
+        element     je, ju, jce, jL, jkS, jV;
+        std::string effort;
+        double      ud = 0.0, centre = 0.0;
+        int64_t     L = 0, kS = 0, V = 0;
+        if (!find_key(jrec, "effort", &je) || !as_string(je, &effort) || !find_key(jrec, "unit", &ju) ||
+            !as_real(ju, &ud) || !find_key(jrec, "centre", &jce) || !as_real(jce, &centre) ||
+            !find_key(jrec, "L", &jL) || !as_i64(jL, &L) || !find_key(jrec, "kS", &jkS) || !as_i64(jkS, &kS) ||
+            !find_key(jrec, "V", &jV) || !as_i64(jV, &V)) {
+            return bad("invalid field types");
+        }
+        const float uf = static_cast<float>(ud);
+        if (!std::isfinite(ud) || ud <= 0.0 || static_cast<double>(uf) != ud) {
+            return bad("unit must be a finite positive exact fp32");
+        }
+        if (centre != sp->centre() || L != static_cast<int64_t>(sp->L) || kS != static_cast<int64_t>(sp->kS) ||
+            V != static_cast<int64_t>(sp->V)) {
+            return bad("redundant code constants mismatch");
+        }
+        rec->unit   = uf;
+        rec->effort = std::move(effort);
+        rec->centre = centre;
+        rec->L      = sp->L;
+        rec->kS     = sp->kS;
+        rec->V      = sp->V;
+        return Status::Ok();
+    };
+
     const std::string_view kind = rec->kind_raw;
     if (kind == "packed") {
         rec->kind = FitqRecordKind::Packed;
         if (keys_within({"kind", "layer", "role", "shape", "parts", "code", "effort", "unit", "centre", "L", "kS", "V",
                          "rot_in", "rot_out", "sign_in"}) &&
             parts_within({"streams", "s_row", "out_signs"})) {
-            element jc, je, ju, jce, jL, jkS, jV;
+            element jc;
             if (!find_key(jrec, "code", &jc) || !as_string(jc, &rec->code_raw)) return bad("missing or invalid code");
             rec->code = fitq_code_from_name(rec->code_raw);
             if (rec->code == FitqCode::Unknown) {
                 mark_unknown("unknown code type '" + rec->code_raw + "'");
             } else {
                 const FitqCodeSpec* sp = fitq_code_spec(rec->code);
-                std::string         effort;
-                double              ud = 0.0, centre = 0.0;
-                int64_t             L = 0, kS = 0, V = 0;
-                if (!find_key(jrec, "effort", &je) || !as_string(je, &effort) || !find_key(jrec, "unit", &ju) ||
-                    !as_real(ju, &ud) || !find_key(jrec, "centre", &jce) || !as_real(jce, &centre) ||
-                    !find_key(jrec, "L", &jL) || !as_i64(jL, &L) || !find_key(jrec, "kS", &jkS) ||
-                    !as_i64(jkS, &kS) || !find_key(jrec, "V", &jV) || !as_i64(jV, &V)) {
-                    return bad("invalid field types");
-                }
-                const float uf = static_cast<float>(ud);
-                if (!std::isfinite(ud) || ud <= 0.0 || static_cast<double>(uf) != ud) {
-                    return bad("unit must be a finite positive exact fp32");
-                }
-                rec->unit = uf;
-                if (centre != static_cast<double>(sp->centre256) / 256.0 || L != static_cast<int64_t>(sp->L) ||
-                    kS != static_cast<int64_t>(sp->kS) || V != static_cast<int64_t>(sp->V)) {
-                    return bad("redundant code constants mismatch");
-                }
-                if (!mat_shape_ok()) return bad("shape must be [N,K], multiples of 16");
-                Status st = parse_rot();
+                Status              st = parse_trellis_meta(sp);
                 if (!st.ok()) return st;
+                if (!mat_shape_ok()) return bad("shape must be [N,K], multiples of 16");
+                st = parse_rot();
+                if (!st.ok()) return st;
+                if (opts.enforce_engine_blocks && (rec->rot_in > 4096 || rec->rot_out > 128)) {
+                    return bad("block exceeds engine limit (rot_in <= 4096, rot_out <= 128)");
+                }
                 const uint64_t n = rec->shape[0], k = rec->shape[1];
                 const int32_t  si = part_idx("streams"), sr = part_idx("s_row");
                 uint64_t       tiles = 0, want_streams = 0;
@@ -302,6 +474,42 @@ Status parse_record(const std::string& name, const element& jrec_el, FitqRecord*
             rec->primary = u8;
             rec->s_row   = sc;
         }
+    } else if (kind == "packedrow" && opts.accept_packedrow) {
+        // P31 row-streamed trellis: shape [R, d] (d % 32 == 0), parts `scale` (fp16 [R]) + `streams`
+        // (R rows of fitq_packedrow_stride_words(code, d) u32 words). No rotation fields.
+        rec->kind    = FitqRecordKind::PackedRow;
+        rec->rot_in  = 0;
+        rec->rot_out = 0;
+        if (keys_within({"kind", "layer", "role", "shape", "parts", "code", "effort", "unit", "centre", "L", "kS", "V"}) &&
+            parts_within({"scale", "streams"})) {
+            element jc;
+            if (!find_key(jrec, "code", &jc) || !as_string(jc, &rec->code_raw)) return bad("missing or invalid code");
+            rec->code = fitq_code_from_name(rec->code_raw);
+            if (rec->code == FitqCode::Unknown) {
+                mark_unknown("unknown code type '" + rec->code_raw + "'");
+            } else {
+                const FitqCodeSpec* sp = fitq_code_spec(rec->code);
+                Status              st = parse_trellis_meta(sp);
+                if (!st.ok()) return st;
+                if (rec->shape.size() != 2 || rec->shape[0] == 0 || rec->shape[1] == 0 || (rec->shape[1] % 32) != 0 ||
+                    rec->shape[1] > std::numeric_limits<uint32_t>::max()) {
+                    return bad("shape must be [R, d] with d % 32 == 0");
+                }
+                const uint64_t r = rec->shape[0];
+                const uint64_t stride = fitq_packedrow_stride_words(*sp, static_cast<uint32_t>(rec->shape[1]));
+                uint64_t       row_words = 0, want_streams = 0;
+                if (!mul_u64(r, stride, &row_words) || !mul_u64(row_words, 4, &want_streams) ||
+                    r > std::numeric_limits<uint64_t>::max() / 2) {
+                    return bad("streams size overflows");
+                }
+                const int32_t sc = part_idx("scale"), si = part_idx("streams");
+                if (sc < 0 || nbytes_of(sc) != 2 * r || si < 0 || nbytes_of(si) != want_streams) {
+                    return bad("scale / streams size mismatch");
+                }
+                rec->primary = si;
+                rec->s_row   = sc;
+            }
+        }
     } else if (kind == "exact") {
         rec->kind    = FitqRecordKind::Exact;
         rec->rot_in  = 0;
@@ -347,7 +555,7 @@ Status parse_record(const std::string& name, const element& jrec_el, FitqRecord*
             rec->primary = bi;
         }
     } else {
-        // Includes `packedrow` and any future kind.
+        // Any future kind (and `packedrow` unless FitqParseOptions::accept_packedrow).
         mark_unknown("unsupported kind '" + rec->kind_raw + "'");
     }
     return Status::Ok();
@@ -360,6 +568,28 @@ const FitqRecord* FitqInfo::find(std::string_view name) const noexcept {
     auto it = std::lower_bound(records.begin(), records.end(), name,
                                [](const FitqRecord& r, std::string_view n) { return std::string_view(r.name) < n; });
     return (it != records.end() && it->name == name) ? &*it : nullptr;
+}
+
+bool find_json_member_span(std::string_view t, size_t obj_begin, std::string_view key, JsonSpan* out) noexcept {
+    if (out == nullptr || obj_begin >= t.size() || t[obj_begin] != '{') return false;
+    size_t i = json_skip_ws(t, obj_begin + 1);
+    while (i < t.size() && t[i] == '"') {
+        const size_t key_end = json_skip_string(t, i);
+        if (key_end == std::string_view::npos) return false;
+        const bool match = raw_key_equals(t.substr(i + 1, key_end - i - 2), key);
+        i = json_skip_ws(t, key_end);
+        if (i >= t.size() || t[i] != ':') return false;
+        const size_t vb = json_skip_ws(t, i + 1);
+        const size_t ve = json_skip_value(t, vb);
+        if (ve == std::string_view::npos) return false;
+        if (match) {
+            *out = {vb, ve};
+            return true;
+        }
+        i = json_skip_ws(t, ve);
+        if (i < t.size() && t[i] == ',') i = json_skip_ws(t, i + 1);
+    }
+    return false;
 }
 
 Status parse_fitq_prefix(std::span<const uint8_t> bytes, uint64_t file_bytes, uint64_t* header_len) {
@@ -408,7 +638,13 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
     try {
         const simdjson::padded_string json(text.data(), text.size());
         simdjson::dom::parser         parser;
-        element                       root_el;
+        // FITQ allows arbitrary-precision integers in free-form meta.model.config (magneto's reader keeps them as
+        // overflow-flagged ints). Newer simdjson can store them as strings instead of failing the parse; older
+        // releases (the pinned FetchContent fallback) have no such option and reject them.
+        [](auto& p) {
+            if constexpr (requires { p.number_as_string(true); }) p.number_as_string(true);
+        }(parser);
+        element root_el;
         if (parser.parse(json).get(root_el) != simdjson::SUCCESS) return fq_error("malformed header JSON");
         simdjson::dom::object root;
         if (root_el.get_object().get(root) != simdjson::SUCCESS || root.size() != 4 || !keys_unique(root)) {
@@ -431,6 +667,14 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
             return fq_error("missing 'tensors' object");
         }
         if (!keys_unique(meta) || !keys_unique(tensors)) return fq_error("duplicate object key");
+        {   // Every nested object (meta.model[.config], meta.names, meta.drafter[.target], tensors.*, ...).
+            std::string dup;
+            switch (deep_check(root_el, 0, &dup)) {
+                case DeepCheck::Duplicate: return fq_error("duplicate key '" + dup + "' in a nested object");
+                case DeepCheck::TooDeep:   return fq_error("header JSON nesting exceeds " + std::to_string(kMaxJsonDepth));
+                case DeepCheck::Ok:        break;
+            }
+        }
 
         FitqMetaSummary& m = info.meta;
         element          v;
@@ -481,7 +725,10 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
                     simdjson::dom::object cfg;
                     if (find_key(jm, "config", &e) && e.get_object().get(cfg) == simdjson::SUCCESS) {
                         element mt;
-                        if (find_key(cfg, "model_type", &mt) && mt.type() == ET::STRING) as_string(mt, &m.model_type);
+                        if (find_key(cfg, "model_type", &mt) && mt.type() == ET::STRING &&
+                            as_string(mt, &m.model_type) && !m.model_type.empty()) {
+                            m.model_type_from_config = true;
+                        }
                     }
                 }
                 if (find_key(jm, "config_sha256", &e) && e.type() == ET::STRING) as_string(e, &m.model_config_sha256);
@@ -546,7 +793,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
             auto it = tsha.find(e.key);
             if (it == tsha.end()) return fq_error("tensors contains '" + std::string(e.key) + "' without tensor_sha256");
             FitqRecord rec;
-            st = parse_record(std::string(e.key), e.value, &rec);
+            st = parse_record(std::string(e.key), e.value, opts, &rec);
             if (!st.ok()) return st;
             as_string(it->second, &rec.tensor_sha256);
             info.records.push_back(std::move(rec));
@@ -555,8 +802,63 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
         return Status::Err(ErrorCode::OutOfMemory, "fitq: out of memory parsing header");
     }
 
+    // Raw byte spans for weights_sha256 / signature (the DOM above already proved the text well-formed).
+    {
+        const size_t root_begin = json_skip_ws(text, 0);
+        JsonSpan     meta_s, tensors_s, tsha_s, wsha_s, sig_s;
+        if (!find_json_member_span(text, root_begin, "meta", &meta_s) ||
+            !find_json_member_span(text, root_begin, "tensors", &tensors_s) ||
+            !find_json_member_span(text, meta_s.begin, "tensor_sha256", &tsha_s) ||
+            !find_json_member_span(text, meta_s.begin, "weights_sha256", &wsha_s) ||
+            !find_json_member_span(text, meta_s.begin, "signature", &sig_s)) {
+            return fq_error("cannot locate meta / tensors / tensor_sha256 / weights_sha256 / signature spans");
+        }
+        // The two hex values must be plain 64-digit strings (no escapes): span = quote + 64 + quote.
+        if (wsha_s.size() != 66 || sig_s.size() != 66) {
+            return fq_error("meta.weights_sha256 / meta.signature must be unescaped 64-digit strings");
+        }
+        // Signature rule shared by every consumer: the exact 13-byte text `"signature":"` occurs exactly once and
+        // the 64 digits that follow it are the ones meta.signature names.
+        {
+            const std::string_view marker = "\"signature\":\"";
+            const size_t           first  = text.find(marker);
+            if (first == std::string_view::npos || text.find(marker, first + 1) != std::string_view::npos ||
+                first + marker.size() != sig_s.begin + 1) {
+                return fq_error("header must contain \"signature\":\" exactly once, at meta.signature");
+            }
+        }
+        auto absolute = [](JsonSpan s, uint64_t shrink) {
+            return JsonSpan{kFitqPrefixBytes + s.begin + shrink, kFitqPrefixBytes + s.end - shrink};
+        };
+        info.raw.json_text          = {kFitqPrefixBytes, kFitqPrefixBytes + text.size()};
+        info.raw.meta_json          = absolute(meta_s, 0);
+        info.raw.tensors_json       = absolute(tensors_s, 0);
+        info.raw.tensor_sha256_json = absolute(tsha_s, 0);
+        info.raw.weights_sha256_hex = absolute(wsha_s, 1);
+        info.raw.signature_hex      = absolute(sig_s, 1);
+    }
+
     std::sort(info.records.begin(), info.records.end(),
               [](const FitqRecord& a, const FitqRecord& b) { return a.name < b.name; });
+
+    // Canonical layout (FORMAT.md §3.3): part offsets are exactly align64(previous end), in (record, part) name order.
+    if (opts.strict_layout) {
+        uint64_t expected = 0, last_end = 0;
+        for (const auto& rec : info.records) {
+            for (const auto& p : rec.parts) {
+                if (p.offset != expected) {
+                    return fq_error("part '" + rec.name + "." + p.name + "' offset " + std::to_string(p.offset) +
+                                    " != expected " + std::to_string(expected));
+                }
+                if (p.offset > last_end) info.gaps.push_back({last_end, p.offset});  // [begin, end) of the zero gap
+                last_end = p.offset + p.nbytes;  // cannot overflow: checked per part
+                if (last_end > std::numeric_limits<uint64_t>::max() - (kFitqPartAlign - 1)) {
+                    return fq_error("part layout overflows");
+                }
+                expected = (last_end + kFitqPartAlign - 1) / kFitqPartAlign * kFitqPartAlign;
+            }
+        }
+    }
 
     // Layout: every part within the file, non-overlapping unless tolerated, exact file size.
     struct SpanRef {
@@ -572,7 +874,7 @@ Status parse_fitq(std::span<const uint8_t> bytes, uint64_t file_bytes, const Fit
     });
     uint64_t max_end = 0;
     for (const auto& s : spans) {
-        if (!opts.allow_overlap && s.off < max_end) {
+        if ((!opts.allow_overlap || opts.strict_layout) && s.off < max_end) {
             return fq_error("overlapping parts (second part belongs to '" + info.records[s.rec].name + "')");
         }
         max_end = std::max(max_end, s.off + s.len);  // off + len cannot overflow: checked per part
