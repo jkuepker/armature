@@ -1,42 +1,31 @@
 # `armature` — Working State
 
-**Updated:** 2026-12-20 (Overnight `/hybrid-swarm` complete: Phase 0 + Hardening + Phase 4 `armature_format` merged & verified macOS+Linux; Phase 1 `stator` 63/63 PASS on `spark1`; Phase 2 `dynamo` 30/30 PASS + 0-bit `golden-dump` + live HTTP smoke on `endor`)
+**Updated:** 2026-12-20 (Overnight `/hybrid-swarm` COMPLETE: `armature` Phases 0 + Core Hardening + Phase 4 merged & pushed; Phases 1–3 (`stator`, `dynamo`, `magneto`) ALL cross-model signed off, hardware-verified, and landed cleanly on `main` @ `third_party/armature` `b2a34a5`)
 
 ## Current Focus
-- **`armature` (`main`):** Phases 0 + Core Hardening + Phase 4 (`armature_format` + CMake packaging) are **COMPLETE, reviewed, merged, and verified (7/7 `ctest`, 0 warnings)** on both macOS AppleClang 21 (`endor`, `fleetq #20454`) and Linux GCC 13.3.0 (`spark2`, `fleetq #20455`).
-- **Phase 1 (`stator`):** Ready to merge from `/opt/code/stator/.worktrees/armature-adopt` (`cc5e99c`, **63/63 `ctest` PASS** on `spark1` `fleetq #20445`, cross-model signed off).
-- **Phase 2 (`dynamo`):** Ready to merge from `/opt/code/dynamo/.worktrees/armature-adopt` (`b7f2f8e9`, **30/30 `ctest` PASS** on `endor` `fleetq #20448`, **0-bit `golden-dump`** parity + live `dynamo-serve` smoke `fleetq #20452`, cross-model signed off).
-- **Phase 3 (`magneto`):** Deferred until uncommitted `p33` + `nemochonk` WIP on `/opt/code/magneto` (`main`) is committed.
+- **All 4 repos are live and verified on `main`:**
+  - **`armature`** (`main` @ `b2a34a5` + this `STATE.md` commit, pushed to `origin/main`): Phases 0 + Core Hardening + Phase 4 (`armature_format` + CMake packaging) verified **7/7 `ctest` PASS, 0 warnings** on macOS AppleClang 21 (`endor`, `fleetq #20454`) and Linux GCC 13.3.0 (`spark2`, `fleetq #20455`), plus `cmake --install` + `find_package(Armature)` consumer (`fleetq #20438`).
+  - **Phase 1 — `stator`** (`main` @ `1591b7b`, `third_party/armature` @ `b2a34a5`): `+587 / -14,573` (~14.0K net LOC removed); 0 host/nvcc warnings (`-DSTATOR_WERROR=ON`, CUDA 13.0.88 `sm_121a`, GCC 13.3.0); **63/63 `ctest` PASS** (`62 passed, 1 intentional --gpu skip`) on `spark1` (`fleetq #20461`, `231.72 s`), 6/6 post-merge `wave-g8b` targeted tests (`fleetq #20486`, `3.32 s`), and **live `stator-serve` HTTP/Prometheus/chat smoke PASS** on `muse-glimmer-1.5-30b-nvfp4.stator` (`fleetq #20488`, `earlyoom: active`, 67 GB avail, zero `vllm:spec_decode_*` leak, `enable_thinking=false` -> `"4"`). Cross-model signed off.
+  - **Phase 2 — `dynamo`** (`main` @ `e33b695`, `third_party/armature` @ `b2a34a5`): `+609 / -12,458` (~11.8K net LOC removed); 0 warnings (`-DDYNAMO_WERROR=ON`, AppleClang 21); **30/30 `ctest` PASS** on `endor` (`fleetq #20460`, `612.68 s`), **`QWEN4_GOLDEN_DUMP_IDENTICAL_0BIT`** (`qwen4-35b-a3b-dynamoq-q4.dynamo`, `fleetq #20468`), live `dynamo-serve` HTTP/Prometheus smoke (`muse-glimmer-1.5-30b-nvfp4.dynamo`, `fleetq #20452`), and fresh `/opt/code/dynamo/build` rebuilt on `main` (`fleetq #20470`). Cross-model signed off.
+  - **Phase 3 — `magneto`** (`main` @ `a7077d3`, `third_party/armature` @ `b2a34a5`): `+1,250 / -10,175` (~8.9K net LOC removed); 0 warnings (`ARMATURE_ALLOW_FETCHCONTENT=OFF`, offline dep bridge, zero HIP leakage); **7/7 `ctest -L cpu` PASS** (`fleetq #20482`, `1.05 s`) and **12/12 `ctest -L gpu` PASS** (`fleetq #20483`, `351.71 s`) on `tatooine` (`2x R9700`, `radiance` restored UP & healthy). Cross-model signed off.
 
 ## Completed & Key Decisions
-- Architecture & extensibility plan locked in [docs/plans/2026-12-19-armature-architecture.md](docs/plans/2026-12-19-armature-architecture.md) (`unanimis` `21411a00-45c9-4e27-ac7a-91b39fa63274`).
-- **`armature` `main` (`4ee5137` + `STATE.md`):**
-  - All 6 pure-C++20 static libraries (`armature_platform`, `armature_tokenizer`, `armature_cache`, `armature_runtime`, `armature_server`, `armature_format`) + umbrella `armature::core` + standalone `examples/starter_engine/CMakeLists.txt` + `ARMATURE_INSTALL` (`install()` + `ArmatureConfig.cmake`).
-  - **Core Hardening (`cc0a9dc`, cross-model signed off):**
-    - Checked `uint64_t` arithmetic/overflow guards in `KVPoolGeometry::compute` & `AlignedBuffer` (`src/cache/cache_common.cpp`).
-    - `fstat` file-size & upper-bound payload validation before allocating in `SsdStore::read_leaf_snapshot` + `ConfigSnapshot` lock safety (`src/cache/ssd_store.cpp`, `src/platform/direct_io.{hpp,cpp}`).
-    - $O(L \log L)$ min-heap `bpe_piece_large()` (>128 B), early `kMaxSafeVocabSize` + integer checks, and strict UTF-8/base64 checks in `src/tokenizer/nemochonk_loader.cpp`.
-    - Copy-and-unlock before invoking custom factories in `tokenizer_registry.cpp` & `parser_factory.cpp`; chunk-invariant runaway header check + `tool_call_index` in `muse_glimmer_parser.cpp`; `saw_call_id_` fallback in `nemochonk_parser.cpp`; duplicate active `request_id` rejection in `dp_router_engine.cpp`; zero homelab mentions across `include/` and `src/`.
-    - `SuffixAutomaton::last_match_len()` override matching `dynamo` semantics (`src/cache/suffix_automaton.cpp`).
-    - 8 new deterministic-seed randomized property tests in `tests/property/prop_armature_core.cpp`.
-  - **Phase 4 `armature_format` & CMake packaging (`b924938` + `9bddf72`, cross-model signed off):**
-    - Pure C++20 `include/armature/format.hpp` with byte-exact `static_assert(sizeof/offsetof)` proofs for `STATOR01`/`DYNAMO01` v1/v2 (`BundleHeader`, `BundleTensorDesc`, `BundleModelDims`, `DynamoQMeta`, `FitqMeta`), 16 B `FitqPrefix`, and 8 B `SafetensorsPrefix`.
-    - `src/format/{bundle_header,fitq_meta,safetensors_meta}.cpp` (strict `keys_unique()` on every FITQ JSON object, v2 `aux_offset` 128 B alignment, portable overflow checks, 100/128 MiB header caps) + `tests/unit/test_format.cpp` + `tests/property/prop_format.cpp` (128-bit oracle).
-  - **Combined Verification (0 warnings under `-DARMATURE_WERROR=ON`, Release):**
-    - macOS AppleClang 21 (`endor`, `fleetq #20454`): **7/7 `ctest` PASS (`0.46 s`)**.
-    - Linux GCC 13.3.0 (`spark2`, `fleetq #20455`, `earlyoom: active`, 79 GB avail): **7/7 `ctest` PASS (`0.15 s`)**.
-- **Phase 1 (`stator`, `/opt/code/stator/.worktrees/armature-adopt`, branch `armature-adopt` @ `cc5e99c`, pinned `armature` `85b6ea3`):**
-  - `+587 / -14,573` (~14K net LOC removed); 0 host/nvcc warnings (`-DSTATOR_WERROR=ON`, CUDA 13.0.88 `sm_121a`, GCC 13.3.0); **`63/63` (`62 passed, 1 intentional --gpu skip`) `ctest` PASS on `spark1`** (`fleetq #20445`, `195.16 s`, `earlyoom: active`, 81–83 GB avail). Cross-model signed off.
-- **Phase 2 (`dynamo`, `/opt/code/dynamo/.worktrees/armature-adopt`, branch `armature-adopt` @ `b7f2f8e9`, pinned `armature` `cc0a9dc`):**
-  - `+612 / -12,460` (~12K net LOC removed); 0 warnings (`-DDYNAMO_WERROR=ON`, AppleClang 21); **`30/30` `ctest` PASS on `endor`** (`fleetq #20448`, `640.34 s`); **0-bit diff `QWEN4_GOLDEN_DUMP_IDENTICAL_0BIT`** on `qwen4-35b-a3b-dynamoq-q4.dynamo` + live `dynamo-serve` HTTP/Prometheus smoke on `muse-glimmer-1.5-30b-nvfp4.dynamo` (`fleetq #20452`, 16 s). Cross-model signed off.
+- Architecture & extensibility blueprint: [docs/plans/2026-12-19-armature-architecture.md](docs/plans/2026-12-19-armature-architecture.md) (`unanimis` `21411a00-45c9-4e27-ac7a-91b39fa63274`).
+- **Net deduplication across all 3 engines:** `+2,446 / -37,206` (~34,760 net LOC eliminated) while keeping 0 warnings, 0 GPU/OS header leaks in `include/armature/`, and 0 homelab references in `armature`.
+- **`armature` Core Hardening (`cc0a9dc`) & Phase 4 `armature_format` (`4ee5137`):**
+  - Checked `uint64_t` overflow guards in `KVPoolGeometry::compute` & `AlignedBuffer`; `fstat` + payload cap in `SsdStore::read_leaf_snapshot`; $O(L \log L)$ min-heap `bpe_piece_large()` + UTF-8/base64/vocab validation in `nemochonk_loader.cpp`; unlock-before-callback in registries; chunk-invariant header cap + `tool_call_index` in `muse_glimmer_parser.cpp`; `saw_call_id_` fallback in `nemochonk_parser.cpp`; duplicate `request_id` rejection in `dp_router_engine.cpp`; `SuffixAutomaton::last_match_len()`; 8 deterministic-seed property tests in `tests/property/prop_armature_core.cpp`.
+  - Pure C++20 `include/armature/format.hpp` (`STATOR01`/`DYNAMO01` v1/v2, `FitqPrefix`, `SafetensorsPrefix` with byte-exact `static_assert(sizeof/offsetof)`), `src/format/{bundle_header,fitq_meta,safetensors_meta}.cpp` (strict `keys_unique()`, v2 `aux_offset` 128 B alignment), `cmake/ArmatureConfig.cmake.in` + `ARMATURE_INSTALL`, `tests/unit/test_format.cpp`, `tests/property/prop_format.cpp`.
+- **Intentional Engine-Specific Retentions:**
+  - `magneto` intentionally retains `models/qwen4/src/qwen4_chat.cpp` (`"Reasoning effort is set to..."` system turn + tool-arg canonicalization) for `T=0` parity while delegating the Qwen4 tokenizer core and all of Nemochonk (Tekken v15 + Mistral chat + `[THINK]`/`[TOOL_CALLS]` parser) to `armature`.
+  - `dynamo` explicitly rejects unsupported `FP8_E4M3` / `FP4_E2M1_G16` in `KVCacheManager::create()` (`ErrorCode::Unsupported`).
+- **Worktrees:** All three adoption worktrees (`.worktrees/armature-adopt` in `stator`, `dynamo`, `magneto`) have been cleanly removed and all three main checkouts have `third_party/armature` initialized and registered at `b2a34a5`.
 
 ## Open Questions / Blockers
-- Kept `/opt/code/stator/.worktrees/armature-adopt` (`cc5e99c`) and `/opt/code/dynamo/.worktrees/armature-adopt` (`b7f2f8e9`) intact because both adoption branches are unmerged and ready for review/merge.
-- `stator` `cc5e99c` currently pins `armature` `85b6ea3`; optionally bump to `armature/main` (`4ee5137`+) and run live `stator-serve` smoke on `spark1` when ready to merge.
-- `magneto` (`main` @ `58bd675`) has uncommitted `p33` + `nemochonk` WIP; Phase 3 should start after that WIP is committed.
-- `engine-spec/engine-parity.yaml`: backward-compatible `shared_runtimes:` + `engines[].armature:` schema proposal drafted (not committed).
+- **Remote pushes for consumer repos:** Only `/opt/code/armature` `main` has been pushed to `origin/main` (required by submodule pointers). Local `main` commits in `stator` (`1591b7b`), `dynamo` (`e33b695`), and `magneto` (`a7077d3`) await user OK before pushing to remotes.
+- **`spark1:~/code/stator` untouched:** Another agent (`mg-g8ab` / `wave-g9b` worktree) was actively running `nsys` profiles on `spark1`, so `stator` verification used isolated `spark1:~/code/stator-armature-adopt` without touching `spark1:~/code/stator`. Sync `spark1:~/code/stator` via `scripts/spark_sync_build.sh` when ready.
+- **`engine-spec/engine-parity.yaml`:** Backward-compatible `shared_runtimes:` + per-engine `armature:` schema proposal is drafted (not applied, awaiting user approval per `engine-spec/AGENTS.md`).
 
 ## Next Steps
-1. Merge Phase 1 (`stator` `armature-adopt` @ `cc5e99c`) and Phase 2 (`dynamo` `armature-adopt` @ `b7f2f8e9`) into their respective `main` branches (and optionally bump their `third_party/armature` pins to `main` head for Phase 4 `armature_format`), then remove both `.worktrees/armature-adopt` worktrees.
-2. Once `magneto`'s `p33` + `nemochonk` WIP is committed, execute Phase 3 (`magneto` adoption in `/opt/code/magneto/.worktrees/armature-adopt`).
-3. Apply the approved `engine-spec/engine-parity.yaml` `shared_runtimes` + `engines[].armature` tracking schema.
+1. Review and push `stator` (`1591b7b`), `dynamo` (`e33b695`), and `magneto` (`a7077d3`) `main` branches to their remotes when ready.
+2. Optionally migrate `stator`, `dynamo`, and `magneto` binary format headers (`STATOR01`/`DYNAMO01`/`FITQ`/`safetensors`) onto `armature_format` (already built & verified in `armature` `b2a34a5`).
+3. Approve/apply the `engine-spec/engine-parity.yaml` `shared_runtimes` + `engines[].armature` tracking block if desired.
