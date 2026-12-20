@@ -142,7 +142,8 @@ struct SsdStore::Impl {
     }
 
     void start_workers(uint32_t n_read) {
-        if (workers_running.exchange(true)) return;
+        // Caller holds lifecycle_mu. Reset stop flags and spawn threads BEFORE advertising running.
+        if (workers_running.load()) return;
         {
             std::lock_guard<std::mutex> lk(read_pool.m);
             read_pool.stop = false;
@@ -154,6 +155,7 @@ struct SsdStore::Impl {
         const uint32_t nr = std::max<uint32_t>(1u, n_read);
         for (uint32_t i = 0; i < nr; ++i) read_pool.threads.emplace_back(pool_loop, &read_pool, this);
         for (uint32_t i = 0; i < 2u; ++i) write_pool.threads.emplace_back(pool_loop, &write_pool, this);
+        workers_running.store(true, std::memory_order_release);
     }
 
     bool pools_idle() {
@@ -194,7 +196,11 @@ struct SsdStore::Impl {
             std::lock_guard<std::mutex> lk(wmu);
             pending_write_bytes = 0;
         }
-        workers_running.store(false);
+        {
+            // Publish under idle_mu so flush()'s predicate cannot miss the transition.
+            std::lock_guard<std::mutex> lk(idle_mu);
+            workers_running.store(false);
+        }
         idle_cv.notify_all();
     }
 
@@ -289,6 +295,7 @@ Status SsdStore::open(const std::string& dir,
     std::unordered_map<std::string, FileEntry> index;
     uint64_t disk_bytes = 0;
     uint64_t clock      = 0;
+    AlignedBuffer hdr_buf; // reused across all .idt header reads (allocated lazily once)
     for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
         std::error_code fec;
         if (!entry.is_regular_file(fec)) continue;
@@ -304,9 +311,8 @@ Status SsdStore::open(const std::string& dir,
             // tails stay on disk (quota-evictable) but are never advertised via tail_prompt_lengths().
             bool valid = false;
             if (sz > kSsdFileAlign) {
-                AlignedBuffer hdr_buf;
                 platform::DirectFile f;
-                if (AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf).ok() &&
+                if ((hdr_buf.valid() || AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf).ok()) &&
                     platform::open_direct_read(fe.path.c_str(), &f, cfg.force_buffered).ok()) {
                     uint64_t fsize = 0;
                     if (platform::file_size(f.fd, &fsize).ok() && fsize == sz &&
@@ -769,15 +775,6 @@ bool SsdStore::try_enqueue_async_write(uint64_t payload_bytes, std::function<voi
         impl_->dropped_writes.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    {
-        std::lock_guard<std::mutex> lk(impl_->wmu);
-        const uint64_t cap = impl_->max_pending_write_bytes;
-        if (payload_bytes > cap || impl_->pending_write_bytes > cap - payload_bytes) {
-            impl_->dropped_writes.fetch_add(1, std::memory_order_relaxed);
-            return false;
-        }
-        impl_->pending_write_bytes += payload_bytes;
-    }
     Impl* self = impl_.get();
     auto wrapped = [self, payload_bytes, job = std::move(job)]() {
         // Release the pending-bytes reservation even if the job throws.
@@ -791,13 +788,17 @@ bool SsdStore::try_enqueue_async_write(uint64_t payload_bytes, std::function<voi
         job();
     };
     {
+        // Lock order: write_pool.m -> wmu. The running/stop check, the cap check, the byte reservation and
+        // the push happen atomically so a concurrent close()/open() cannot desynchronize the accounting.
         std::lock_guard<std::mutex> lk(impl_->write_pool.m);
-        if (impl_->write_pool.stop) {
-            std::lock_guard<std::mutex> wl(impl_->wmu);
-            impl_->pending_write_bytes -= std::min(impl_->pending_write_bytes, payload_bytes);
+        std::lock_guard<std::mutex> wl(impl_->wmu);
+        const uint64_t cap = impl_->max_pending_write_bytes;
+        if (!impl_->workers_running.load(std::memory_order_acquire) || impl_->write_pool.stop ||
+            payload_bytes > cap || impl_->pending_write_bytes > cap - payload_bytes) {
             impl_->dropped_writes.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
+        impl_->pending_write_bytes += payload_bytes;
         impl_->write_pool.q.push_back(std::move(wrapped));
     }
     impl_->write_pool.cv.notify_one();

@@ -481,7 +481,7 @@ RadixLookupResult RadixPrefixTree::lookup(const int32_t* token_ids,
     }
 
     // 2. Longest leaf snapshot whose covering pages are all available.
-    const uint32_t max_covered_len = res.matched_full_pages * pt + (pt - 1u);
+    const uint64_t max_covered_len = static_cast<uint64_t>(res.matched_full_pages) * pt + (pt - 1u);
     auto usable_len = [&](uint32_t slen) noexcept {
         return slen > 0 && slen <= num_tokens && slen <= max_covered_len &&
                (slen / pt) <= res.matched_full_pages && policy.floor_to_grid(slen) == slen;

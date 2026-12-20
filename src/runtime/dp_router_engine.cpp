@@ -157,9 +157,10 @@ struct SharedRouterState {
         const bool warm = (prefix_hash != 0u) && prefix_history[pref].contains(prefix_hash);
         const uint64_t skew_w = static_cast<uint64_t>(max_prefix_skew) * DpRouterEngine::kSlotLoadWeightTokens;
 
-        if (warm && pref_act <= best_act + max_prefix_skew) {
+        const uint64_t best_act_skewed = static_cast<uint64_t>(best_act) + max_prefix_skew;
+        if (warm && pref_act <= best_act_skewed) {
             if (pref_pf <= best_pf + skew_w + kWarmPrefixPrefillSlack) return pref;
-        } else if (max_prefix_skew > 0u && pref_act <= best_act + max_prefix_skew) {
+        } else if (max_prefix_skew > 0u && pref_act <= best_act_skewed) {
             const uint64_t pref_score = static_cast<uint64_t>(pref_act) * DpRouterEngine::kSlotLoadWeightTokens + pref_pf;
             const uint64_t best_score = static_cast<uint64_t>(best_act) * DpRouterEngine::kSlotLoadWeightTokens + best_pf;
             if (pref_score <= best_score + skew_w) return pref;
