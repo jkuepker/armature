@@ -63,6 +63,9 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
     if (spec.kind == tokenizers::kHfBpeMuseGlimmer) {
         return load_muse_glimmer_tokenizer(spec.dir, out);
     }
+    if (spec.kind == tokenizers::kHfBpeNemoChonk) {
+        return load_nemochonk_tokenizer(spec.dir, out);
+    }
     return Status::Err(ErrorCode::InvalidArgument,
                        "Tokenizer::load: unknown tokenizer kind '" + spec.kind + "'");
 }
@@ -91,6 +94,9 @@ Status ChatTemplateRenderer::create(std::string_view family,
     }
     if (family == families::kMuseGlimmer) {
         return create_muse_glimmer_chat_template(tokenizer, out);
+    }
+    if (family == families::kNemoChonk) {
+        return create_nemochonk_chat_template(tokenizer, out);
     }
     return Status::Err(ErrorCode::InvalidArgument,
                        "ChatTemplateRenderer::create: unknown family '" + std::string(family) + "'");

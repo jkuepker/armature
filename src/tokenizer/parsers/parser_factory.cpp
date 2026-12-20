@@ -102,6 +102,9 @@ std::unique_ptr<StreamDeltaParser> StreamDeltaParser::create(const Tokenizer& to
     if (kind == tokenizers::kHfBpeMuseGlimmer) {
         return create_muse_glimmer_reasoning_parser(tokenizer, starts_in_reasoning);
     }
+    if (kind == tokenizers::kHfBpeNemoChonk) {
+        return create_nemochonk_reasoning_parser(tokenizer, starts_in_reasoning);
+    }
     return std::make_unique<PassthroughContentParser>(tokenizer);
 }
 

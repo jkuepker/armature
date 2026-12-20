@@ -108,6 +108,19 @@ Status create_muse_glimmer_chat_template(const Tokenizer& tokenizer, std::unique
 std::unique_ptr<ReasoningStreamParser> create_muse_glimmer_reasoning_parser(const Tokenizer& tokenizer,
                                                                             bool starts_in_reasoning);
 
+// NemoChonk (`src/tokenizer/nemochonk_loader.cpp`, `tokenizers::kHfBpeNemoChonk`): Mistral Tekken (v15) byte-level BPE
+// loaded from `tekken.json` (`path` is a directory containing `tekken.json`, or the file itself).
+Status load_nemochonk_tokenizer(const std::string& path, std::unique_ptr<Tokenizer>* out);
+Status load_nemochonk_tokenizer_from_json(std::string_view tekken_json, std::unique_ptr<Tokenizer>* out);
+std::vector<std::string_view> tekken_pretokenize(std::string_view text);
+
+// NemoChonk Mistral instruct (tekken v7+/v13/v15) chat template (`templates/nemochonk_template.cpp`).
+Status create_nemochonk_chat_template(const Tokenizer& tokenizer, std::unique_ptr<ChatTemplateRenderer>* out);
+
+// NemoChonk streaming `[THINK]` / `[TOOL_CALLS]` parser (`parsers/nemochonk_parser.cpp`).
+std::unique_ptr<ReasoningStreamParser> create_nemochonk_reasoning_parser(const Tokenizer& tokenizer,
+                                                                         bool starts_in_reasoning);
+
 namespace detail {
 
 // ============================================================================

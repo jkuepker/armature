@@ -5,8 +5,10 @@
 #include "armature/cache.hpp"
 #include "armature/dp_router.hpp"
 #include "armature/server.hpp"
+#include "armature/tokenizer.hpp"
 #include "reference_engine.hpp"
 #include "reference_engine.cpp"
+#include "tokenizer/tokenizer_internal.hpp"
 
 #include "../test_check.hpp"
 #include <cmath>
@@ -233,6 +235,69 @@ void prop_dp_router_accounting(std::mt19937_64& rng) {
     dp->stop();
 }
 
+void prop_tekken_pretokenize_lossless(std::mt19937_64& rng) {
+    static const char* kPool[] = {
+        "a", "Z", " ", "\t", "\n", "\r\n", "0", "9", "/", ".", "!", "é", "🚀", "中", "assistant", "12345678"
+    };
+    constexpr size_t kPoolN = sizeof(kPool) / sizeof(kPool[0]);
+    for (int trial = 0; trial < 200; ++trial) {
+        std::string s;
+        const size_t pieces = 1 + (rng() % 24);
+        for (size_t i = 0; i < pieces; ++i) {
+            s += kPool[rng() % kPoolN];
+        }
+        const auto toks = tekken_pretokenize(s);
+        std::string rejoined;
+        for (auto sv : toks) {
+            CHECK(!sv.empty());
+            rejoined.append(sv);
+        }
+        CHECK(rejoined == s);
+    }
+}
+
+void prop_muse_glimmer_parser_chunk_invariance(std::mt19937_64& rng) {
+    example::ReferenceTokenizer tok;
+    auto run_with_chunks = [&](std::string_view stream, bool split_random) {
+        auto parser = create_muse_glimmer_reasoning_parser(tok, /*starts_in_reasoning=*/false);
+        auto* bf = dynamic_cast<detail::ByteFeedable*>(parser.get());
+        CHECK(bf != nullptr);
+        std::vector<ParsedStreamDelta> deltas;
+        if (!split_random) {
+            bf->feed_bytes(stream, &deltas);
+        } else {
+            size_t pos = 0;
+            while (pos < stream.size()) {
+                const size_t step = 1 + (rng() % 5);
+                const size_t len = std::min(step, stream.size() - pos);
+                bf->feed_bytes(stream.substr(pos, len), &deltas);
+                pos += len;
+            }
+        }
+        parser->flush(&deltas);
+        std::string r, c;
+        for (const auto& d : deltas) {
+            if (d.channel == DeltaChannel::Reasoning) r += d.text;
+            else if (d.channel == DeltaChannel::Content) c += d.text;
+        }
+        return std::pair<std::string, std::string>{std::move(r), std::move(c)};
+    };
+
+    const std::string streams[] = {
+        " to=self<|message|>step 1 🚀<|eom|><|start|>assistant to=user<|message|>final answer<|eot|>",
+        "assistant is a regular word at start of prefilled to=user content<|eot|>",
+        "<|start|><|eom|>assistant after eom is content<|eot|>",
+    };
+    for (const auto& s : streams) {
+        const auto ref = run_with_chunks(s, false);
+        for (int trial = 0; trial < 25; ++trial) {
+            const auto got = run_with_chunks(s, true);
+            CHECK(got.first == ref.first);
+            CHECK(got.second == ref.second);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -243,6 +308,8 @@ int main() {
     prop_ssd_bitflip_rejected(rng);
     prop_prometheus_invariants(rng);
     prop_dp_router_accounting(rng);
+    prop_tekken_pretokenize_lossless(rng);
+    prop_muse_glimmer_parser_chunk_invariance(rng);
     std::printf("prop_armature_core: ALL PASS\n");
     return 0;
 }
