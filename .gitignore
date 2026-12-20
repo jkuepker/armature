@@ -1,0 +1,19 @@
+# Build artifacts
+build/
+build-*/
+.worktrees/
+compile_commands.json
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Python / tests
+__pycache__/
+*.pyc
+.pytest_cache/
+.hypothesis/
+*.log
