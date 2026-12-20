@@ -22,6 +22,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <queue>
 #include <span>
 #include <sstream>
 #include <string>
@@ -73,6 +74,13 @@ Cp utf8_at(std::string_view s, size_t i) noexcept {
         const uint8_t b = static_cast<uint8_t>(s[i + k]);
         if ((b & 0xC0) != 0x80) return {0xFFFD, 1};
         cp = (cp << 6) | (b & 0x3F);
+    }
+    if ((n == 2 && cp < 0x80) ||
+        (n == 3 && cp < 0x800) ||
+        (n == 4 && cp < 0x10000) ||
+        (cp >= 0xD800 && cp <= 0xDFFF) ||
+        cp > 0x10FFFF) {
+        return {0xFFFD, 1};
     }
     return {cp, n};
 }
@@ -197,10 +205,15 @@ bool b64_decode(std::string_view in, std::string* out) {
         return t;
     }();
     out->clear();
-    uint32_t acc  = 0;
-    int      bits = 0;
+    uint32_t acc     = 0;
+    int      bits    = 0;
+    bool     saw_pad = false;
     for (char ch : in) {
-        if (ch == '=') break;
+        if (ch == '=') {
+            saw_pad = true;
+            continue;
+        }
+        if (saw_pad) return false;
         const int8_t v = table[static_cast<uint8_t>(ch)];
         if (v < 0) return false;
         acc = (acc << 6) | static_cast<uint32_t>(v);
@@ -450,6 +463,14 @@ private:
             out->push_back(r + off);
             return;
         }
+        if (piece.size() == 1) {
+            out->push_back(unk_id_ >= 0 ? unk_id_ : 0);
+            return;
+        }
+        if (piece.size() > 128) {
+            bpe_piece_large(piece, out);
+            return;
+        }
         std::vector<size_t> bounds(piece.size() + 1);
         for (size_t i = 0; i <= piece.size(); ++i) bounds[i] = i;
         while (bounds.size() > 2) {
@@ -467,6 +488,71 @@ private:
         }
         for (size_t i = 0; i + 1 < bounds.size(); ++i) {
             const int32_t r = rank_of(piece.substr(bounds[i], bounds[i + 1] - bounds[i]));
+            out->push_back(r == INT32_MAX ? (unk_id_ >= 0 ? unk_id_ : 0) : r + off);
+        }
+    }
+
+    // O(L log L) doubly-linked list + min-heap BPE matching leftmost-min-rank tie-breaking.
+    void bpe_piece_large(std::string_view piece, std::vector<int32_t>* out) const {
+        const size_t  n       = piece.size();
+        const int32_t off     = static_cast<int32_t>(num_special_);
+        constexpr size_t kNil = static_cast<size_t>(-1);
+        struct Node {
+            size_t start = 0;
+            size_t end   = 0;
+            size_t prev  = kNil;
+            size_t next  = kNil;
+            bool   alive = true;
+        };
+        std::vector<Node> nodes(n);
+        for (size_t i = 0; i < n; ++i) {
+            nodes[i] = {i, i + 1, i > 0 ? i - 1 : kNil, i + 1 < n ? i + 1 : kNil, true};
+        }
+        struct Cand {
+            int32_t rank;
+            size_t  left_start;
+            size_t  left_idx;
+            size_t  right_idx;
+            size_t  merged_end;
+            bool operator>(const Cand& o) const noexcept {
+                if (rank != o.rank) return rank > o.rank;
+                return left_start > o.left_start;
+            }
+        };
+        std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+        auto push_pair = [&](size_t li, size_t ri) {
+            if (li == kNil || ri == kNil) return;
+            const size_t  st = nodes[li].start;
+            const size_t  en = nodes[ri].end;
+            const int32_t r  = rank_of(piece.substr(st, en - st));
+            if (r != INT32_MAX) {
+                pq.push({r, st, li, ri, en});
+            }
+        };
+        for (size_t i = 0; i + 1 < n; ++i) {
+            push_pair(i, i + 1);
+        }
+        while (!pq.empty()) {
+            const Cand c = pq.top();
+            pq.pop();
+            Node& left  = nodes[c.left_idx];
+            Node& right = nodes[c.right_idx];
+            if (!left.alive || !right.alive || left.next != c.right_idx ||
+                left.start != c.left_start || right.end != c.merged_end) {
+                continue;
+            }
+            left.end    = right.end;
+            left.next   = right.next;
+            right.alive = false;
+            if (right.next != kNil) {
+                nodes[right.next].prev = c.left_idx;
+            }
+            push_pair(left.prev, c.left_idx);
+            push_pair(c.left_idx, left.next);
+        }
+        for (size_t cur = 0; cur != kNil; cur = nodes[cur].next) {
+            const Node&   nd = nodes[cur];
+            const int32_t r  = rank_of(piece.substr(nd.start, nd.end - nd.start));
             out->push_back(r == INT32_MAX ? (unk_id_ >= 0 ? unk_id_ : 0) : r + off);
         }
     }
@@ -513,6 +599,8 @@ Status load_nemochonk_tokenizer_from_json(std::string_view tekken_json, std::uni
     const std::string      padded(tekken_json);
     if (auto e = parser.parse(padded).get(root)) return tk_err(simdjson::error_message(e));
 
+    constexpr uint64_t kMaxSafeVocabSize = 1u << 22;
+
     TekkenParts           parts;
     simdjson::dom::object cfg;
     if (root["config"].get(cfg) != simdjson::SUCCESS) return tk_err("missing `config` object");
@@ -523,17 +611,19 @@ Status load_nemochonk_tokenizer_from_json(std::string_view tekken_json, std::uni
         if (cfg["pattern"].get(sv) != simdjson::SUCCESS) return tk_err("missing config.pattern");
         parts.pattern = std::string(sv);
         if (cfg["version"].get(sv) == simdjson::SUCCESS) parts.version = std::string(sv);
-        if (cfg["default_num_special_tokens"].get(e) != simdjson::SUCCESS || !num_of(e, &d) || d < 1 || d > 1e7) {
+        if (cfg["default_num_special_tokens"].get(e) != simdjson::SUCCESS || !num_of(e, &d) ||
+            d < 1 || d > static_cast<double>(kMaxSafeVocabSize) || d != std::floor(d)) {
             return tk_err("missing/invalid config.default_num_special_tokens");
         }
         parts.num_special_tokens = static_cast<uint32_t>(d);
         if (cfg["default_vocab_size"].get(e) == simdjson::SUCCESS) {
-            if (!num_of(e, &d) || d < 1 || d > 4e9) return tk_err("invalid config.default_vocab_size");
+            if (!num_of(e, &d) || d < 1 || d > static_cast<double>(kMaxSafeVocabSize) || d != std::floor(d)) {
+                return tk_err("invalid config.default_vocab_size");
+            }
             parts.vocab_size = static_cast<uint32_t>(d);
         }
     }
 
-    constexpr uint64_t kMaxSafeVocabSize = 1u << 22;
     {
         simdjson::dom::array vocab;
         if (root["vocab"].get(vocab) != simdjson::SUCCESS) return tk_err("missing `vocab` array");
@@ -575,12 +665,12 @@ Status load_nemochonk_tokenizer_from_json(std::string_view tekken_json, std::uni
             double                 d = 0.0;
             simdjson::dom::element re;
             std::string_view       s;
-            if (v["rank"].get(re) != simdjson::SUCCESS || !num_of(re, &d) || d < 0 || d != std::floor(d)) {
+            if (v["rank"].get(re) != simdjson::SUCCESS || !num_of(re, &d) || d < 0 ||
+                d >= static_cast<double>(parts.num_special_tokens) || d != std::floor(d)) {
                 return tk_err("special token without a valid rank");
             }
             if (v["token_str"].get(s) != simdjson::SUCCESS) return tk_err("special token without token_str");
             const size_t id = static_cast<size_t>(d);
-            if (id >= parts.num_special_tokens) return tk_err("special token rank >= default_num_special_tokens");
             if (id >= parts.special_tokens.size()) parts.special_tokens.resize(id + 1);
             if (!parts.special_tokens[id].empty()) return tk_err("duplicate special token rank " + std::to_string(id));
             parts.special_tokens[id] = std::string(s);

@@ -45,6 +45,7 @@ public:
         tool_id_.clear();
         tool_args_.clear();
         saw_args_        = false;
+        saw_call_id_     = false;
         next_tool_index_ = 0;
     }
 
@@ -69,6 +70,7 @@ public:
             }
             if (ids_.call_id >= 0 && tid == ids_.call_id) {
                 state_ = State::ToolCallId;
+                saw_call_id_ = true;
                 return;
             }
             if (is_special(tid)) return;
@@ -136,7 +138,7 @@ private:
             out->push_back(std::move(d));
         } else {
             std::string raw = (ids_.tool_calls >= 0 ? tok_.token_piece(ids_.tool_calls) : std::string()) + tool_name_;
-            if (!tool_id_.empty()) {
+            if (saw_call_id_) {
                 raw += (ids_.call_id >= 0 ? tok_.token_piece(ids_.call_id) : std::string()) + tool_id_;
             }
             if (saw_args_) {
@@ -150,8 +152,9 @@ private:
         tool_name_.clear();
         tool_id_.clear();
         tool_args_.clear();
-        saw_args_ = false;
-        state_    = State::Content;
+        saw_args_    = false;
+        saw_call_id_ = false;
+        state_       = State::Content;
     }
 
     const Tokenizer&             tok_;
@@ -164,6 +167,7 @@ private:
     std::string                  tool_id_;
     std::string                  tool_args_;
     bool                         saw_args_        = false;
+    bool                         saw_call_id_     = false;
     uint32_t                     next_tool_index_ = 0;
 };
 

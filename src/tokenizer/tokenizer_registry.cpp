@@ -44,12 +44,14 @@ Status Tokenizer::load(const TokenizerLoadSpec& spec, std::unique_ptr<Tokenizer>
     if (!out) {
         return Status::Err(ErrorCode::InvalidArgument, "Tokenizer::load out pointer is null");
     }
+    TokenizerFactory custom;
     {
         std::lock_guard<std::mutex> lk(tok_reg_mu());
         auto it = tokenizer_registry().find(spec.kind);
-        if (it != tokenizer_registry().end() && it->second) {
-            return it->second(spec, out);
-        }
+        if (it != tokenizer_registry().end()) custom = it->second;
+    }
+    if (custom) {
+        return custom(spec, out);
     }
     if (spec.kind == tokenizers::kTiktokenO200k) {
         return load_inkling2_tokenizer(spec.dir, out);
@@ -76,12 +78,14 @@ Status ChatTemplateRenderer::create(std::string_view family,
     if (!out) {
         return Status::Err(ErrorCode::InvalidArgument, "ChatTemplateRenderer::create out pointer is null");
     }
+    TemplateFactory custom;
     {
         std::lock_guard<std::mutex> lk(tok_reg_mu());
         auto it = template_registry().find(std::string(family));
-        if (it != template_registry().end() && it->second) {
-            return it->second(tokenizer, out);
-        }
+        if (it != template_registry().end()) custom = it->second;
+    }
+    if (custom) {
+        return custom(tokenizer, out);
     }
     if (family == families::kInkling2) {
         return create_inkling2_chat_template(tokenizer, out);

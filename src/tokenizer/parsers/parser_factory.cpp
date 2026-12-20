@@ -83,12 +83,14 @@ void register_stream_parser(std::string tokenizer_kind, ParserFactoryFn factory)
 std::unique_ptr<StreamDeltaParser> StreamDeltaParser::create(const Tokenizer& tokenizer,
                                                              bool starts_in_reasoning) {
     const std::string kind = tokenizer.kind();
+    ParserFactoryFn custom;
     {
         std::lock_guard<std::mutex> lk(parser_reg_mu());
         auto it = parser_registry().find(kind);
-        if (it != parser_registry().end() && it->second) {
-            return it->second(tokenizer, starts_in_reasoning);
-        }
+        if (it != parser_registry().end()) custom = it->second;
+    }
+    if (custom) {
+        return custom(tokenizer, starts_in_reasoning);
     }
     if (kind == tokenizers::kTiktokenO200k) {
         return create_inkling2_reasoning_parser(tokenizer, starts_in_reasoning);

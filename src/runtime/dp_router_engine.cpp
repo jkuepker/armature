@@ -81,7 +81,10 @@ struct DpRouterEngine::Impl {
         }
         active_counts[entry->replica_idx].fetch_sub(1, std::memory_order_acq_rel);
         std::lock_guard<std::mutex> lk(route_mu);
-        in_flight.erase(entry->request_id);
+        auto it = in_flight.find(entry->request_id);
+        if (it != in_flight.end() && it->second == entry) {
+            in_flight.erase(it);
+        }
     }
 };
 
@@ -208,19 +211,29 @@ Status DpRouterEngine::submit(GenerationRequest req, TokenCallback on_event) {
     if (impl_->replicas.empty()) {
         return Status::Err(ErrorCode::BackendError, "DpRouterEngine has no replicas");
     }
-    if (req.request_id == 0) {
-        req.request_id = impl_->synthetic_req_id.fetch_add(1, std::memory_order_relaxed);
-    }
+    const bool synthetic = (req.request_id == 0);
     if (!req.cancel_flag) {
         req.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     }
 
     const size_t idx = impl_->choose_replica(req.prompt_tokens);
-    auto entry = std::make_shared<InFlightEntry>(idx, req.request_id, req.cancel_flag);
-    impl_->active_counts[idx].fetch_add(1, std::memory_order_acq_rel);
+    std::shared_ptr<InFlightEntry> entry;
     {
         std::lock_guard<std::mutex> lk(impl_->route_mu);
-        impl_->in_flight[req.request_id] = entry;
+        if (synthetic) {
+            do {
+                req.request_id = impl_->synthetic_req_id.fetch_add(1, std::memory_order_relaxed);
+                if (req.request_id == 0) {
+                    req.request_id = impl_->synthetic_req_id.fetch_add(1, std::memory_order_relaxed);
+                }
+            } while (impl_->in_flight.find(req.request_id) != impl_->in_flight.end());
+        } else if (impl_->in_flight.find(req.request_id) != impl_->in_flight.end()) {
+            return Status::Err(ErrorCode::InvalidArgument,
+                               "DpRouterEngine::submit duplicate active request_id");
+        }
+        entry = std::make_shared<InFlightEntry>(idx, req.request_id, req.cancel_flag);
+        impl_->in_flight.emplace(req.request_id, entry);
+        impl_->active_counts[idx].fetch_add(1, std::memory_order_acq_rel);
     }
 
     Impl* impl_ptr = impl_.get();

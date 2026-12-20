@@ -6,7 +6,7 @@
 // Shared tokenizer code (`bpe_core`, `pretok_o200k`, `json_grammar`, `text_util`, `unicode_tables`) and
 // `include/stator/` must NEVER include this header (AGENTS.md §3.3).
 //
-// Ground truth (spark1, `DeepSeek-V4.1-Flash-1214` `tokenizer.json` + `encoding/encoding.py` + `chat_template.jinja`):
+// Ground truth (`DeepSeek-V4.1-Flash-1214` `tokenizer.json` + `encoding/encoding.py` + `chat_template.jinja`):
 //   - `model.vocab` = 128,000 byte-level BPE ranks (ids 0..127999; ids 0..2 are the bos / eos / pad literals, which
 //     are ALSO listed in `added_tokens`), `model.merges` = 127,741 entries (rank-ordered by target id), no
 //     `ignore_merges`, no byte fallback, empty normalizer, ByteLevel post-processor / decoder.

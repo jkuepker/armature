@@ -338,11 +338,15 @@ private:
             return true;
         }
         if (m == std::string::npos) {
-            if (in_.size() > kMaxHeaderBytes) {
+            if (in_.size() > kMaxHeaderBytes + mg::kLitMessage.size()) {
                 state_ = State::Content;  // runaway "header": surface as content rather than buffer forever
                 return true;
             }
             return false;
+        }
+        if (m > kMaxHeaderBytes) {
+            state_ = State::Content;  // runaway "header" > kMaxHeaderBytes: chunk-invariant with streaming case
+            return true;
         }
         std::string_view rest = std::string_view(in_).substr(0, m);
         if (starts_with(rest, kAssistant)) rest.remove_prefix(kAssistant.size());
@@ -467,6 +471,7 @@ private:
                     tool_.erase(0, seg_len);
                     ParsedStreamDelta d;
                     d.channel = DeltaChannel::ToolCall;
+                    d.tool_call_index = call_seq_;
                     d.tool_call.id = "call_" + std::to_string(call_seq_++);
                     d.tool_call.name = name.empty() ? tool_name_ : detail::sanitize_utf8(name);
                     d.tool_call.arguments_json = std::move(args);

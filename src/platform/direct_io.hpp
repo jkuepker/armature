@@ -46,6 +46,7 @@ Status open_direct_write_create(const char* path, DirectFile* out) noexcept;
 
 Status pread_all(int fd, void* dst, uint64_t bytes, uint64_t offset) noexcept;
 Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t offset) noexcept;
+Status file_size(int fd, uint64_t* out_bytes) noexcept;
 
 void* alloc_aligned(size_t alignment, size_t bytes) noexcept;
 void  free_aligned(void* ptr) noexcept;

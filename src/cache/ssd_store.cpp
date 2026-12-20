@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -18,10 +19,15 @@ namespace armature::cache {
 
 namespace {
 
-inline constexpr uint32_t kTailChecksumTag = 0xB3010002u;
+inline constexpr uint32_t kTailChecksumTag      = 0xB3010002u;
+inline constexpr uint64_t kMaxLeafSnapshotBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB safety cap
 
-uint64_t align_up(uint64_t v, uint64_t a) noexcept {
-    return (v + a - 1) & ~(a - 1);
+bool checked_align_up(uint64_t v, uint64_t a, uint64_t* out) noexcept {
+    if (a == 0 || (a & (a - 1)) != 0) return false;
+    const uint64_t mask = a - 1;
+    if (v > std::numeric_limits<uint64_t>::max() - mask) return false;
+    *out = (v + mask) & ~mask;
+    return true;
 }
 
 struct FileEntry {
@@ -33,6 +39,22 @@ struct FileEntry {
 } // namespace
 
 struct SsdStore::Impl {
+    struct ConfigSnapshot {
+        std::string      dir;
+        uint64_t         max_bytes = 0;
+        Hash256          build_fp{};
+        KVPoolGeometry   geom{};
+        SsdStoreIdentity identity{};
+        uint16_t         family_id = 0;
+
+        std::string page_path(const Hash256& h) const {
+            return dir + "/" + hash_to_hex(h) + ".ips";
+        }
+        std::string leaf_path(const Hash256& h) const {
+            return dir + "/" + hash_to_hex(h) + ".idt";
+        }
+    };
+
     std::string       dir;
     uint64_t          max_bytes = 0;
     Hash256           build_fp{};
@@ -53,16 +75,21 @@ struct SsdStore::Impl {
     mutable std::atomic<uint64_t> read_ns{0};
     std::atomic<uint64_t>         tmp_seq{0};
 
-    std::string page_path(const Hash256& h) const {
-        return dir + "/" + hash_to_hex(h) + ".ips";
-    }
-    std::string leaf_path(const Hash256& h) const {
-        return dir + "/" + hash_to_hex(h) + ".idt";
+    bool snapshot_config(ConfigSnapshot* out) const {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!opened) return false;
+        out->dir       = dir;
+        out->max_bytes = max_bytes;
+        out->build_fp  = build_fp;
+        out->geom      = geom;
+        out->identity  = identity;
+        out->family_id = family_id;
+        return true;
     }
 
     void evict_if_needed_locked(uint64_t incoming_bytes) {
         if (max_bytes == 0) return;
-        while (disk_bytes + incoming_bytes > max_bytes && !index.empty()) {
+        while ((incoming_bytes > max_bytes || disk_bytes > max_bytes - incoming_bytes) && !index.empty()) {
             auto victim = index.begin();
             for (auto it = index.begin(); it != index.end(); ++it) {
                 if (it->second.last_used < victim->second.last_used) {
@@ -147,7 +174,10 @@ Status SsdStore::write_page(const Hash256& prefix_hash, const void* aligned_payl
     if (!aligned_payload || bytes == 0 || (bytes % kSsdFileAlign) != 0) {
         return Status::Err(ErrorCode::InvalidArgument, "SsdStore::write_page requires 16 KiB aligned non-zero bytes");
     }
-    if (!is_open()) return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    Impl::ConfigSnapshot cfg;
+    if (!impl_->snapshot_config(&cfg)) {
+        return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    }
 
     AlignedBuffer hdr_buf;
     if (Status st = AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf); !st.ok()) return st;
@@ -156,20 +186,20 @@ Status SsdStore::write_page(const Hash256& prefix_hash, const void* aligned_payl
     auto* h = reinterpret_cast<SsdGlobalPageHeader*>(hdr_buf.ptr);
     std::memcpy(h->magic, kSsdGlobalPageMagic, 4);
     h->format_version  = kSsdFormatVersionV2;
-    h->page_tokens     = impl_->geom.page_tokens;
-    h->kv_dtype        = static_cast<uint8_t>(impl_->geom.kv_dtype);
-    h->num_full_layers = static_cast<uint8_t>(impl_->geom.spec.num_full_layers);
-    h->model_family    = impl_->family_id;
-    h->kv_heads        = impl_->geom.spec.num_kv_heads;
-    h->head_dim        = impl_->geom.spec.head_dim;
+    h->page_tokens     = cfg.geom.page_tokens;
+    h->kv_dtype        = static_cast<uint8_t>(cfg.geom.kv_dtype);
+    h->num_full_layers = static_cast<uint8_t>(cfg.geom.spec.num_full_layers);
+    h->model_family    = cfg.family_id;
+    h->kv_heads        = cfg.geom.spec.num_kv_heads;
+    h->head_dim        = cfg.geom.spec.head_dim;
     h->payload_bytes   = bytes;
-    std::memcpy(h->build_fp, impl_->build_fp.data(), 32);
+    std::memcpy(h->build_fp, cfg.build_fp.data(), 32);
     std::memcpy(h->prefix_hash, prefix_hash.data(), 32);
 
     const Hash256 payload_csum = blake3_hash(aligned_payload, static_cast<size_t>(bytes));
     std::memcpy(h->padding, payload_csum.data(), 32);
 
-    const std::string final_path = impl_->page_path(prefix_hash);
+    const std::string final_path = cfg.page_path(prefix_hash);
     const std::string tmp_path = final_path + ".tmp." + std::to_string(impl_->tmp_seq.fetch_add(1, std::memory_order_relaxed));
 
     platform::DirectFile f;
@@ -199,6 +229,7 @@ Status SsdStore::write_page(const Hash256& prefix_hash, const void* aligned_payl
     impl_->write_bytes.fetch_add(total_sz, std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->opened || impl_->dir != cfg.dir) return Status::Ok();
     const std::string key = hash_to_hex(prefix_hash) + ".ips";
     auto it = impl_->index.find(key);
     if (it != impl_->index.end()) {
@@ -215,10 +246,13 @@ Status SsdStore::read_page(const Hash256& prefix_hash, void* aligned_dst, uint64
     if (!aligned_dst || bytes == 0 || (bytes % kSsdFileAlign) != 0) {
         return Status::Err(ErrorCode::InvalidArgument, "SsdStore::read_page requires 16 KiB aligned non-zero bytes");
     }
-    if (!is_open()) return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    Impl::ConfigSnapshot cfg;
+    if (!impl_->snapshot_config(&cfg)) {
+        return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string path = impl_->page_path(prefix_hash);
+    const std::string path = cfg.page_path(prefix_hash);
     platform::DirectFile f;
     if (Status st = platform::open_direct_read(path.c_str(), &f); !st.ok()) {
         impl_->misses.fetch_add(1, std::memory_order_relaxed);
@@ -236,14 +270,14 @@ Status SsdStore::read_page(const Hash256& prefix_hash, void* aligned_dst, uint64
     const bool ok =
         std::memcmp(h->magic, kSsdGlobalPageMagic, 4) == 0 &&
         h->format_version == kSsdFormatVersionV2 &&
-        h->page_tokens == impl_->geom.page_tokens &&
-        h->kv_dtype == static_cast<uint8_t>(impl_->geom.kv_dtype) &&
-        h->num_full_layers == static_cast<uint8_t>(impl_->geom.spec.num_full_layers) &&
-        h->model_family == impl_->family_id &&
-        h->kv_heads == impl_->geom.spec.num_kv_heads &&
-        h->head_dim == impl_->geom.spec.head_dim &&
+        h->page_tokens == cfg.geom.page_tokens &&
+        h->kv_dtype == static_cast<uint8_t>(cfg.geom.kv_dtype) &&
+        h->num_full_layers == static_cast<uint8_t>(cfg.geom.spec.num_full_layers) &&
+        h->model_family == cfg.family_id &&
+        h->kv_heads == cfg.geom.spec.num_kv_heads &&
+        h->head_dim == cfg.geom.spec.head_dim &&
         h->payload_bytes == bytes &&
-        std::memcmp(h->build_fp, impl_->build_fp.data(), 32) == 0 &&
+        std::memcmp(h->build_fp, cfg.build_fp.data(), 32) == 0 &&
         std::memcmp(h->prefix_hash, prefix_hash.data(), 32) == 0;
     if (!ok) {
         impl_->misses.fetch_add(1, std::memory_order_relaxed);
@@ -268,6 +302,7 @@ Status SsdStore::read_page(const Hash256& prefix_hash, void* aligned_dst, uint64
     impl_->read_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, dt)), std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->opened || impl_->dir != cfg.dir) return Status::Ok();
     auto it = impl_->index.find(hash_to_hex(prefix_hash) + ".ips");
     if (it != impl_->index.end()) it->second.last_used = ++impl_->clock;
     return Status::Ok();
@@ -280,12 +315,16 @@ bool SsdStore::has_leaf_snapshot(const Hash256& entry_hash) const {
 }
 
 Status SsdStore::write_leaf_snapshot(const RecurrentStateSnapshot& snap) {
-    if (!is_open()) return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    Impl::ConfigSnapshot cfg;
+    if (!impl_->snapshot_config(&cfg)) {
+        return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    }
     if (snap.prompt_len == 0 || snap.num_sections > kMaxSnapshotSections || !snap.payload.valid()) {
         return Status::Err(ErrorCode::InvalidArgument, "SsdStore::write_leaf_snapshot invalid snapshot");
     }
-    const uint64_t payload_bytes = align_up(snap.payload.size, kSsdFileAlign);
-    if (payload_bytes != snap.payload.size) {
+    uint64_t payload_bytes = 0;
+    if (!checked_align_up(snap.payload.size, kSsdFileAlign, &payload_bytes) ||
+        payload_bytes != snap.payload.size) {
         return Status::Err(ErrorCode::InvalidArgument, "snapshot payload must be 16 KiB aligned");
     }
 
@@ -297,12 +336,12 @@ Status SsdStore::write_leaf_snapshot(const RecurrentStateSnapshot& snap) {
     std::memcpy(h->magic, kSsdLeafTailMagic, 4);
     h->format_version = kSsdFormatVersionV2;
     h->prompt_len     = snap.prompt_len;
-    h->model_family   = family_wire_id(snap.model_family.empty() ? impl_->identity.model_family : snap.model_family);
+    h->model_family   = family_wire_id(snap.model_family.empty() ? cfg.identity.model_family : snap.model_family);
     h->layout_version = snap.layout_version;
     h->num_sections   = snap.num_sections;
     h->reserved_u32   = kTailChecksumTag;
     h->payload_bytes  = payload_bytes;
-    std::memcpy(h->build_fp, impl_->build_fp.data(), 32);
+    std::memcpy(h->build_fp, cfg.build_fp.data(), 32);
     std::memcpy(h->entry_hash, snap.entry_hash.data(), 32);
     for (uint32_t i = 0; i < snap.num_sections; ++i) {
         h->sections[i] = snap.sections[i];
@@ -310,7 +349,7 @@ Status SsdStore::write_leaf_snapshot(const RecurrentStateSnapshot& snap) {
     const Hash256 csum = blake3_hash(snap.payload.ptr, static_cast<size_t>(payload_bytes));
     std::memcpy(h->padding, csum.data(), 32);
 
-    const std::string final_path = impl_->leaf_path(snap.entry_hash);
+    const std::string final_path = cfg.leaf_path(snap.entry_hash);
     const std::string tmp_path = final_path + ".tmp." + std::to_string(impl_->tmp_seq.fetch_add(1, std::memory_order_relaxed));
 
     platform::DirectFile f;
@@ -340,6 +379,7 @@ Status SsdStore::write_leaf_snapshot(const RecurrentStateSnapshot& snap) {
     impl_->write_bytes.fetch_add(total_sz, std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->opened || impl_->dir != cfg.dir) return Status::Ok();
     const std::string key = hash_to_hex(snap.entry_hash) + ".idt";
     auto it = impl_->index.find(key);
     if (it != impl_->index.end()) {
@@ -354,15 +394,31 @@ Status SsdStore::write_leaf_snapshot(const RecurrentStateSnapshot& snap) {
 
 Status SsdStore::read_leaf_snapshot(const Hash256& entry_hash, RecurrentStateSnapshot* out) {
     if (!out) return Status::Err(ErrorCode::InvalidArgument, "SsdStore::read_leaf_snapshot out is null");
-    if (!is_open()) return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    Impl::ConfigSnapshot cfg;
+    if (!impl_->snapshot_config(&cfg)) {
+        return Status::Err(ErrorCode::InvalidArgument, "SsdStore is not open");
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string path = impl_->leaf_path(entry_hash);
+    const std::string path = cfg.leaf_path(entry_hash);
     platform::DirectFile f;
     if (Status st = platform::open_direct_read(path.c_str(), &f); !st.ok()) {
         impl_->misses.fetch_add(1, std::memory_order_relaxed);
         return st;
     }
+
+    uint64_t fsize = 0;
+    if (Status st = platform::file_size(f.fd, &fsize); !st.ok()) {
+        impl_->misses.fetch_add(1, std::memory_order_relaxed);
+        return st;
+    }
+    if (fsize < kSsdFileAlign) {
+        impl_->misses.fetch_add(1, std::memory_order_relaxed);
+        return Status::Err(ErrorCode::FormatError, "SsdStore::read_leaf_snapshot file truncated");
+    }
+    const uint64_t file_payload = fsize - kSsdFileAlign;
+    const uint64_t max_allowed =
+        (cfg.max_bytes > 0) ? std::min<uint64_t>(cfg.max_bytes, kMaxLeafSnapshotBytes) : kMaxLeafSnapshotBytes;
 
     AlignedBuffer hdr_buf;
     if (Status st = AlignedBuffer::allocate(kSsdFileAlign, &hdr_buf); !st.ok()) return st;
@@ -376,13 +432,15 @@ Status SsdStore::read_leaf_snapshot(const Hash256& entry_hash, RecurrentStateSna
         std::memcmp(h->magic, kSsdLeafTailMagic, 4) == 0 &&
         h->format_version == kSsdFormatVersionV2 &&
         h->prompt_len > 0 &&
-        h->model_family == impl_->family_id &&
-        h->layout_version == impl_->identity.layout_version &&
+        h->model_family == cfg.family_id &&
+        h->layout_version == cfg.identity.layout_version &&
         h->num_sections <= kMaxSnapshotSections &&
         h->reserved_u32 == kTailChecksumTag &&
         h->payload_bytes > 0 &&
         (h->payload_bytes % kSsdFileAlign) == 0 &&
-        std::memcmp(h->build_fp, impl_->build_fp.data(), 32) == 0 &&
+        h->payload_bytes <= max_allowed &&
+        h->payload_bytes == file_payload &&
+        std::memcmp(h->build_fp, cfg.build_fp.data(), 32) == 0 &&
         std::memcmp(h->entry_hash, entry_hash.data(), 32) == 0;
     if (!ok) {
         impl_->misses.fetch_add(1, std::memory_order_relaxed);
@@ -403,9 +461,9 @@ Status SsdStore::read_leaf_snapshot(const Hash256& entry_hash, RecurrentStateSna
     }
 
     out->entry_hash     = entry_hash;
-    out->build_fp       = impl_->build_fp;
+    out->build_fp       = cfg.build_fp;
     out->prompt_len     = h->prompt_len;
-    out->model_family   = impl_->identity.model_family;
+    out->model_family   = cfg.identity.model_family;
     out->layout_version = h->layout_version;
     out->num_sections   = h->num_sections;
     for (uint32_t i = 0; i < h->num_sections; ++i) {
@@ -420,6 +478,7 @@ Status SsdStore::read_leaf_snapshot(const Hash256& entry_hash, RecurrentStateSna
     impl_->read_ns.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, dt)), std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->opened || impl_->dir != cfg.dir) return Status::Ok();
     auto it = impl_->index.find(hash_to_hex(entry_hash) + ".idt");
     if (it != impl_->index.end()) it->second.last_used = ++impl_->clock;
     return Status::Ok();

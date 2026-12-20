@@ -8,6 +8,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace armature::platform {
@@ -137,6 +138,18 @@ Status pwrite_all(int fd, const void* src, uint64_t bytes, uint64_t offset) noex
         off += static_cast<uint64_t>(n);
         remaining -= static_cast<uint64_t>(n);
     }
+    return Status::Ok();
+}
+
+Status file_size(int fd, uint64_t* out_bytes) noexcept {
+    if (fd < 0 || !out_bytes) {
+        return Status::Err(ErrorCode::InvalidArgument, "file_size: invalid arg");
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        return Status::Err(ErrorCode::IoError, "fstat failed");
+    }
+    *out_bytes = static_cast<uint64_t>(st.st_size);
     return Status::Ok();
 }
 
