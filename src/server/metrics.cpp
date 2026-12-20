@@ -143,7 +143,7 @@ std::string format_prometheus_metrics(const PrometheusSnapshot& snap) {
                       snap.gpu_step_count);
     if (snap.ple_gather_seconds >= 0.0) {
         append_f64_metric(&out, pfx + "_ple_gather_seconds", "counter",
-                          "Total seconds spent gathering unwired embedding rows on CPU.",
+                          "Total seconds spent gathering unwired embedding rows on CPU",
                           snap.ple_gather_seconds);
     }
 
