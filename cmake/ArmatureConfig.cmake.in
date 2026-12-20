@@ -1,0 +1,23 @@
+@PACKAGE_INIT@
+
+# ArmatureConfig.cmake — consumer entry point:
+#   find_package(Armature REQUIRED)
+#   target_link_libraries(my_engine PRIVATE armature::core)   # or armature::format, armature::tokenizer, ...
+#
+# armature's static libraries privately need simdjson / llhttp / fmt; they are re-discovered here with the
+# same logic used at build time (system/Homebrew first; FetchContent is OFF by default for packages).
+
+if(NOT DEFINED ARMATURE_USE_SYSTEM_DEPS)
+    set(ARMATURE_USE_SYSTEM_DEPS ON)
+endif()
+if(NOT DEFINED ARMATURE_ALLOW_FETCHCONTENT)
+    set(ARMATURE_ALLOW_FETCHCONTENT OFF)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/ArmatureDeps.cmake")
+
+if(NOT TARGET armature::core)
+    include("${CMAKE_CURRENT_LIST_DIR}/ArmatureTargets.cmake")
+endif()
+
+check_required_components(Armature)

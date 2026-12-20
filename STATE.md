@@ -20,7 +20,10 @@
     - Full 288-target CUDA + C++20 build: **0 warnings** (`76 GB` RAM free post-build).
     - **9/9 non-NFS CPU/contract/property `ctest` PASS:** `test_cache`, `test_format`, `test_tokenizer` (incl. real Inkling-2-Mini @ `145.49 Mtok/s`), `test_dsv41_tokenizer`, `test_muse_glimmer_tokenizer`, `test_server_contract`, `test_registry`, `property/prop_cache_tokenizer`, `property/prop_format_oom`.
 
+- **Phase 4 (`armature_format`, branch `swarm-format-author-9e0a2d6e`):** `include/armature/format.hpp` (byte-exact `static_assert(sizeof/offsetof)` for the shared `STATOR01`/`DYNAMO01` v1/v2 `BundleHeader`/`BundleTensorDesc`/`BundleModelDims`, `DynamoQMeta`/`FitqMeta` overlays, `FitqPrefix`, `SafetensorsPrefix`), `src/format/{bundle_header,fitq_meta,safetensors_meta}.cpp` (`armature_format` STATIC, private `armature::SIMDJSON`, linked into `armature::core`), `ARMATURE_INSTALL` + `ArmatureConfig.cmake` package, `tests/unit/test_format.cpp`, `tests/property/prop_format.cpp`. Notes: stator/dynamo `TokenizerKind` numbering differs (4 = deepseek_v41 vs muse_glimmer) and is mapped per magic; FITQ signature/SHA-256 values are format-checked, not recomputed. **Verified on macOS (`endor`, AppleClang): 0 warnings, 7/7 ctest PASS, install + `find_package(Armature)` consumer + embedded starter build PASS. Linux GCC (`spark2`) gate NOT yet run** (rsync/ssh from the authoring session was denied).
+
 ## Open Questions / Blockers
+- Phase 4 Linux GCC gate on `spark2` (`-DARMATURE_WERROR=ON`, `ctest`) still to be run.
 - `spark2`'s `/mnt/models` NFS mount timed out on `ls` (`exit=124`), so `/mnt/models`-dependent tests (`prop_qwen4_dflash_parity` P1/P2 and real-checkpoint Qwen4/DSV41 sections) were not run on `spark2`; run the full `scripts/spark_sync_build.sh` + live `/v1/chat/completions` & `/metrics` gate on `spark1` once `#20371` / `#20375` clear.
 - `/opt/code/stator/.worktrees/armature-adopt` kept intentionally (holds unmerged Phase 1 branch `armature-adopt`).
 

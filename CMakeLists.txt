@@ -19,6 +19,7 @@ option(ARMATURE_BUILD_EXAMPLES    "Build examples/starter_engine/"             $
 option(ARMATURE_WERROR            "Treat warnings as errors"                   OFF)
 option(ARMATURE_USE_SYSTEM_DEPS   "Prefer Homebrew/system simdjson/llhttp/fmt" ON)
 option(ARMATURE_ALLOW_FETCHCONTENT "Fallback to FetchContent if deps missing"  ON)
+option(ARMATURE_INSTALL           "Generate install() rules and the ArmatureConfig.cmake package" ${_ARMATURE_IS_TOPLEVEL})
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(ArmatureCompileOpts)
@@ -32,10 +33,12 @@ endif()
 # -----------------------------------------------------------------------------
 add_library(armature_headers INTERFACE)
 target_include_directories(armature_headers INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
 )
+# Warning flags (incl. -Werror) are build-tree only: never exported to package consumers.
 target_link_libraries(armature_headers INTERFACE
-    armature_compile_opts
+    $<BUILD_INTERFACE:armature_compile_opts>
     Threads::Threads
 )
 add_library(armature::headers ALIAS armature_headers)
@@ -48,7 +51,7 @@ file(GLOB _ARM_PLATFORM_SRCS CONFIGURE_DEPENDS
 )
 add_library(armature_platform STATIC ${_ARM_PLATFORM_SRCS})
 target_link_libraries(armature_platform PUBLIC armature_headers)
-target_include_directories(armature_platform PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(armature_platform PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/src>)
 add_library(armature::platform ALIAS armature_platform)
 
 # -----------------------------------------------------------------------------
@@ -106,6 +109,19 @@ target_include_directories(armature_server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/
 add_library(armature::server ALIAS armature_server)
 
 # -----------------------------------------------------------------------------
+# 6. armature_format (frozen DYNAMO01/STATOR01 headers, FITQ + safetensors metadata parsers)
+# -----------------------------------------------------------------------------
+file(GLOB _ARM_FORMAT_SRCS CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/format/*.cpp"
+)
+add_library(armature_format STATIC ${_ARM_FORMAT_SRCS})
+target_link_libraries(armature_format
+    PUBLIC  armature_headers
+    PRIVATE armature::SIMDJSON
+)
+add_library(armature::format ALIAS armature_format)
+
+# -----------------------------------------------------------------------------
 # Umbrella target for GPU engine consumers
 # -----------------------------------------------------------------------------
 add_library(armature_core INTERFACE)
@@ -116,8 +132,54 @@ target_link_libraries(armature_core INTERFACE
     armature_cache
     armature_runtime
     armature_server
+    armature_format
 )
 add_library(armature::core ALIAS armature_core)
+
+# -----------------------------------------------------------------------------
+# Install + package export (ARMATURE_INSTALL; default ON standalone, OFF when embedded)
+# -----------------------------------------------------------------------------
+if(ARMATURE_INSTALL)
+    include(GNUInstallDirs)
+    include(CMakePackageConfigHelpers)
+
+    set(_ARM_INSTALL_TARGETS "")
+    foreach(_t IN ITEMS headers platform tokenizer cache runtime server format core)
+        set_target_properties(armature_${_t} PROPERTIES EXPORT_NAME ${_t})
+        list(APPEND _ARM_INSTALL_TARGETS armature_${_t})
+    endforeach()
+
+    install(TARGETS ${_ARM_INSTALL_TARGETS}
+        EXPORT ArmatureTargets
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    )
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/armature"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING PATTERN "*.hpp"
+    )
+    set(_ARM_CMAKE_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/Armature")
+    install(EXPORT ArmatureTargets
+        NAMESPACE armature::
+        DESTINATION "${_ARM_CMAKE_DIR}"
+    )
+    configure_package_config_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ArmatureConfig.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/ArmatureConfig.cmake"
+        INSTALL_DESTINATION "${_ARM_CMAKE_DIR}"
+    )
+    write_basic_package_version_file(
+        "${CMAKE_CURRENT_BINARY_DIR}/ArmatureConfigVersion.cmake"
+        VERSION ${PROJECT_VERSION}
+        COMPATIBILITY SameMinorVersion
+    )
+    install(FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/ArmatureConfig.cmake"
+        "${CMAKE_CURRENT_BINARY_DIR}/ArmatureConfigVersion.cmake"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ArmatureDeps.cmake"
+        DESTINATION "${_ARM_CMAKE_DIR}"
+    )
+endif()
 
 # -----------------------------------------------------------------------------
 # Starter reference engine example
