@@ -1402,6 +1402,48 @@ void test_ssd_ring_metadata_roundtrip() {
     std::filesystem::remove_all(dir, ec);
 }
 
+void test_ssd_read_leaf_snapshot_into_validation_and_miss() {
+    const std::string dir = fresh_dir("armature_test_ssd_into_validation");
+    const Hash256 fp = blake3_hash("fp-into-val", 10);
+    const KVPoolGeometry geom = small_geom();
+    const SsdStoreIdentity ident{"fam_into_val", 1};
+    SsdStore s;
+    CHECK(s.open(dir, 64ULL * 1024 * 1024, fp, geom, ident, 2).ok());
+
+    RecurrentStateSnapshot meta;
+    uint64_t got = 0;
+
+    // Null destination buffer: rejected before any I/O.
+    CHECK(!s.read_leaf_snapshot_into(Hash256{}, nullptr, kSsdFileAlign, &meta, &got).ok());
+
+    // Misaligned destination pointer: rejected before any I/O.
+    AlignedBuffer dst;
+    CHECK(AlignedBuffer::allocate(kSsdFileAlign, &dst).ok());
+    CHECK(!s.read_leaf_snapshot_into(Hash256{}, dst.ptr + 1, kSsdFileAlign, &meta, &got).ok());
+
+    // Null out_meta: rejected by the shared core before any I/O.
+    CHECK(!s.read_leaf_snapshot_into(Hash256{}, dst.ptr, kSsdFileAlign, nullptr, &got).ok());
+
+    // Undersized capacity for the persisted payload: rejected before the payload read.
+    RecurrentStateSnapshot snap;
+    fill_snap(&snap, fp, "fam_into_val", 64, "into_val_a", 0x77);
+    CHECK(s.write_leaf_snapshot(snap).ok());
+    CHECK(!s.read_leaf_snapshot_into(snap.entry_hash, dst.ptr, kSsdFileAlign - 1, &meta, &got).ok());
+
+    // Unknown entry_hash: clean miss (error status, out_payload_bytes zeroed, no crash).
+    const Hash256 unknown = blake3_hash("into_val_missing", 17);
+    got = 0xDEAD;
+    CHECK(!s.read_leaf_snapshot_into(unknown, dst.ptr, kSsdFileAlign, &meta, &got).ok());
+    CHECK(got == 0);
+
+    // The store is still fully functional after all the rejected calls.
+    CHECK(s.read_leaf_snapshot_into(snap.entry_hash, dst.ptr, kSsdFileAlign, &meta, &got).ok());
+    CHECK(got == kSsdFileAlign && meta.prompt_len == 64 && dst.ptr[0] == 0x77);
+    s.close();
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
 } // namespace
 
 int main() {
@@ -1422,6 +1464,7 @@ int main() {
     test_ssd_striped_tail_reads();
     test_ssd_striped_read_detects_corruption();
     test_ssd_ring_metadata_roundtrip();
+    test_ssd_read_leaf_snapshot_into_validation_and_miss();
     test_dp_router_balance_and_lifetime();
     test_dp_router_concurrent_submit_is_balanced();
     test_dp_router_factory_and_observability();
