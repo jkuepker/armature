@@ -4,10 +4,15 @@
 // 100% character-for-character and token-for-token parity with HF `chat_template.jinja`:
 //   - Reasoning effort map: none=0, minimal=0.1, low=0.2, medium=0.7, high=0.9, xhigh=0.99, max=0.99
 //   - Default effort 0.9; exact Python float formatting (0.0 -> "0", 0.125 -> "0.125", 1e-5 -> "1e-05")
-//   - `enable_thinking = false` without an explicit effort == "none" (v0.18.0 server mapping, moved here)
+//   - `enable_thinking = false` takes top precedence: sets effort to "0" (even if an explicit effort is also
+//     passed) and, when `add_generation_prompt` is true, `tools` is empty, and the last message is not an
+//     assistant message, prefills `<|message_model|><|content_text|>` so Inkling-2-Mini cannot open a
+//     `<|content_thinking|>` block (`contract_check` 8/8 parity; mirrors `muse_glimmer_template.cpp`).
+//   - When `enable_thinking` is unset, explicit effort `"none"` / `0.0` also disables thinking (and prefills
+//     `<|message_model|><|content_text|>` when no tools are present); `enable_thinking = true` never prefills.
 //   - Tool declarations with recursively sorted compact JSON (separators=(",",":"), ensure_ascii=false)
 //   - Tool invocations with {"name":...,"args":{...}}, top-level args sorted (dictsort case_sensitive=true)
-//   - NO generation prompt (model emits <|message_model|> itself); `add_generation_prompt` is ignored
+//   - Default (thinking enabled): NO generation prompt (model emits <|message_model|> itself).
 //   - Segment-level, injection-safe `encode_chat`: framing specials emitted as ids, every data segment
 //     encoded independently with `allow_special = false` (no cross-segment merges)
 
@@ -53,7 +58,21 @@ bool lookup_effort_name(std::string_view key, double* out) noexcept {
     return false;
 }
 
-Status resolve_effort_value(const ChatRenderOptions& opts, double* out_num) {
+struct ThinkingResolution {
+    double effort   = kDefaultEffort;
+    bool   disabled = false;
+};
+
+// Resolve effort and thinking-disabled state (matches muse_glimmer_template.cpp precedence):
+//   1. `enable_thinking == false` always wins -> effort = 0.0, disabled = true.
+//   2. `enable_thinking == true` keeps disabled = false even if effort is "none" / 0.0.
+//   3. `enable_thinking` unset -> effort == 0.0 ("none" or numeric 0.0) sets disabled = true.
+Status resolve_thinking(const ChatRenderOptions& opts, ThinkingResolution* out) {
+    if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
+        out->effort   = 0.0;
+        out->disabled = true;
+        return Status::Ok();
+    }
     double num = kDefaultEffort;
     if (opts.reasoning_effort_str.has_value()) {
         std::string_view key = trim_ascii(*opts.reasoning_effort_str);
@@ -63,16 +82,22 @@ Status resolve_effort_value(const ChatRenderOptions& opts, double* out_num) {
         }
     } else if (opts.reasoning_effort_num.has_value()) {
         num = *opts.reasoning_effort_num;
-    } else if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
-        // v0.18.0 server: `enable_thinking: false` without explicit effort => reasoning_effort "none".
-        num = 0.0;
     }
     if (std::isnan(num) || num < 0.0 || num > kMaxEffort) {
         return Status::Err(ErrorCode::InvalidArgument,
                            "reasoning_effort must be in [0.0, 0.99]");
     }
-    *out_num = num;
+    const bool force_enabled = opts.enable_thinking.has_value() && *opts.enable_thinking;
+    out->effort   = num;
+    out->disabled = !force_enabled && (num == 0.0);
     return Status::Ok();
+}
+
+bool should_prefill_content(const std::vector<ChatMessage>& messages,
+                            const ChatRenderOptions& opts,
+                            bool thinking_disabled) noexcept {
+    return thinking_disabled && opts.add_generation_prompt && opts.tools.empty() &&
+           (messages.empty() || messages.back().role != "assistant");
 }
 
 std::string format_effort_string(double num) {
@@ -162,13 +187,13 @@ Status Inkling2ChatTemplate::render(const std::vector<ChatMessage>& messages,
     if (!out_rendered) {
         return Status::Err(ErrorCode::InvalidArgument, "out_rendered is null");
     }
-    double effort_num = kDefaultEffort;
-    Status st = resolve_effort_value(opts, &effort_num);
+    ThinkingResolution thinking;
+    Status st = resolve_thinking(opts, &thinking);
     if (!st.ok()) return st;
 
     const std::string effort_block =
         "<|message_system|><|content_text|>Thinking effort level: " +
-        format_effort_string(effort_num) + "<|end_message|>";
+        format_effort_string(thinking.effort) + "<|end_message|>";
 
     std::string out;
     out.reserve(512);
@@ -253,6 +278,11 @@ Status Inkling2ChatTemplate::render(const std::vector<ChatMessage>& messages,
         out.append(effort_block);
     }
 
+    if (should_prefill_content(messages, opts, thinking.disabled)) {
+        out.append(inkling2_tok::kLitMsgModel);
+        out.append(inkling2_tok::kLitContentText);
+    }
+
     *out_rendered = std::move(out);
     return Status::Ok();
 }
@@ -265,10 +295,10 @@ Status Inkling2ChatTemplate::encode_chat(const std::vector<ChatMessage>& message
         return Status::Err(ErrorCode::InvalidArgument, "out_ids is null");
     }
     if (out_starts_in_reasoning) {
-        *out_starts_in_reasoning = false;  // Inkling emits no generation prompt
+        *out_starts_in_reasoning = false;  // Inkling never starts inside reasoning
     }
-    double effort_num = kDefaultEffort;
-    Status st = resolve_effort_value(opts, &effort_num);
+    ThinkingResolution thinking;
+    Status st = resolve_thinking(opts, &thinking);
     if (!st.ok()) return st;
 
     out_ids->clear();
@@ -306,7 +336,7 @@ Status Inkling2ChatTemplate::encode_chat(const std::vector<ChatMessage>& message
         return Status::Ok();
     };
 
-    const std::string effort_body = "Thinking effort level: " + format_effort_string(effort_num);
+    const std::string effort_body = "Thinking effort level: " + format_effort_string(thinking.effort);
 
     // 1. Optional tool declarations block.
     if (!opts.tools.empty()) {
@@ -381,6 +411,11 @@ Status Inkling2ChatTemplate::encode_chat(const std::vector<ChatMessage>& message
     if (!effort_emitted) {
         st = append_block(ids_.msg_system, {}, ids_.content_text, effort_body);
         if (!st.ok()) return st;
+    }
+
+    if (should_prefill_content(messages, opts, thinking.disabled)) {
+        out_ids->push_back(ids_.msg_model);
+        out_ids->push_back(ids_.content_text);
     }
 
     return Status::Ok();

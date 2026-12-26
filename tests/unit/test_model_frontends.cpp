@@ -3,6 +3,7 @@
 // chat template, streaming [THINK]/[TOOL_CALLS] parser, and JsonSchemaGrammar integration).
 
 #include "armature/tokenizer.hpp"
+#include "tokenizer/inkling2_specials.hpp"
 #include "tokenizer/muse_glimmer_specials.hpp"
 #include "tokenizer/nemochonk_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
@@ -343,11 +344,195 @@ void test_nemochonk_tekken_frontend() {
     CHECK((mask[static_cast<size_t>(lbrace_id) / 32] & (1u << (lbrace_id % 32))) != 0u);
 }
 
+class MockInkling2Tokenizer final : public Tokenizer {
+public:
+    MockInkling2Tokenizer() {
+        int32_t next = 256;
+        auto add_sp = [&](std::string_view lit) {
+            const int32_t id = next++;
+            sp_to_id_[std::string(lit)] = id;
+            id_to_sp_[id] = std::string(lit);
+            return id;
+        };
+        specials_.pad = add_sp(inkling2_tok::kLitPad);
+        add_sp(inkling2_tok::kLitMsgUser);
+        add_sp(inkling2_tok::kLitMsgModel);
+        add_sp(inkling2_tok::kLitMsgSystem);
+        add_sp(inkling2_tok::kLitMsgTool);
+        add_sp(inkling2_tok::kLitContentText);
+        specials_.eos = add_sp(inkling2_tok::kLitEos);
+        add_sp(inkling2_tok::kLitContentThinking);
+        add_sp(inkling2_tok::kLitEndMessage);
+        add_sp(inkling2_tok::kLitContentToolError);
+        add_sp(inkling2_tok::kLitContentXml);
+        add_sp(inkling2_tok::kLitInvokeToolJson);
+        add_sp(inkling2_tok::kLitInvokeToolText);
+        specials_.stop_ids = {specials_.eos};
+        vocab_size_ = static_cast<uint32_t>(next);
+    }
+
+    std::string            kind() const override { return std::string(tokenizers::kTiktokenO200k); }
+    uint32_t               vocab_size_real() const noexcept override { return vocab_size_; }
+    const SpecialTokenIds& special_ids() const noexcept override { return specials_; }
+    int32_t                eos_token_id() const noexcept override { return specials_.eos; }
+    int32_t                pad_token_id() const noexcept override { return specials_.pad; }
+
+    Status encode(std::string_view text, bool /*allow_special*/, std::vector<int32_t>* out_ids) const override {
+        out_ids->clear();
+        for (unsigned char c : text) out_ids->push_back(static_cast<int32_t>(c));
+        return Status::Ok();
+    }
+
+    std::string decode(const int32_t* ids, size_t count, bool skip_special) const override {
+        std::string out;
+        for (size_t i = 0; i < count; ++i) {
+            const int32_t id = ids[i];
+            if (auto it = id_to_sp_.find(id); it != id_to_sp_.end()) {
+                if (!skip_special) out += it->second;
+            } else if (id >= 0 && id < 256) {
+                out.push_back(static_cast<char>(id));
+            }
+        }
+        return out;
+    }
+
+    std::string token_piece(int32_t token_id) const override {
+        if (auto it = id_to_sp_.find(token_id); it != id_to_sp_.end()) return it->second;
+        if (token_id >= 0 && token_id < 256) return std::string(1, static_cast<char>(token_id));
+        return {};
+    }
+
+    std::optional<int32_t> special_token_id(std::string_view literal) const override {
+        auto it = sp_to_id_.find(std::string(literal));
+        if (it == sp_to_id_.end()) return std::nullopt;
+        return it->second;
+    }
+
+private:
+    SpecialTokenIds                          specials_;
+    uint32_t                                 vocab_size_ = 256;
+    std::unordered_map<std::string, int32_t> sp_to_id_;
+    std::unordered_map<int32_t, std::string> id_to_sp_;
+};
+
+void test_inkling2_thinking_and_parser() {
+    MockInkling2Tokenizer tok;
+    std::unique_ptr<ChatTemplateRenderer> tpl;
+    CHECK(ChatTemplateRenderer::create(families::kInkling2, tok, &tpl).ok());
+
+    const int32_t id_msg_model = *tok.special_token_id(inkling2_tok::kLitMsgModel);
+    const int32_t id_content_text = *tok.special_token_id(inkling2_tok::kLitContentText);
+    const int32_t id_end_msg = *tok.special_token_id(inkling2_tok::kLitEndMessage);
+    const int32_t id_eos = *tok.special_token_id(inkling2_tok::kLitEos);
+
+    const std::vector<ChatMessage> msgs = {
+        ChatMessage{"user", "What is 2 + 2?", "", "", "", {}},
+    };
+
+    // 1. Default: effort 0.9, no generation prompt prefill.
+    std::string rendered;
+    CHECK(tpl->render(msgs, {}, &rendered).ok());
+    CHECK(rendered ==
+          "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+          "<|message_user|><|content_text|>What is 2 + 2?<|end_message|>");
+
+    // 2. enable_thinking=false without tools: overrides explicit effort and prefills `<|message_model|><|content_text|>`.
+    ChatRenderOptions no_think;
+    no_think.enable_thinking = false;
+    no_think.reasoning_effort_str = "high";
+    CHECK(tpl->render(msgs, no_think, &rendered).ok());
+    CHECK(rendered ==
+          "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"
+          "<|message_user|><|content_text|>What is 2 + 2?<|end_message|>"
+          "<|message_model|><|content_text|>");
+
+    std::vector<int32_t> ids;
+    bool starts_in_reasoning = true;
+    CHECK(tpl->encode_chat(msgs, no_think, &ids, &starts_in_reasoning).ok());
+    CHECK(!starts_in_reasoning);
+    CHECK(ids.size() >= 2);
+    CHECK(ids[ids.size() - 2] == id_msg_model);
+    CHECK(ids[ids.size() - 1] == id_content_text);
+    CHECK(tok.decode(ids.data(), ids.size(), /*skip_special=*/false) == rendered);
+
+    // 3. enable_thinking=false with numeric effort also wins.
+    ChatRenderOptions no_think_num;
+    no_think_num.enable_thinking = false;
+    no_think_num.reasoning_effort_num = 0.7;
+    CHECK(tpl->render(msgs, no_think_num, &rendered).ok());
+    CHECK(rendered.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+    CHECK(rendered.ends_with("<|message_model|><|content_text|>"));
+
+    // 4. enable_thinking=false WITH tools: effort 0, NO prefill so tool invocations remain reachable.
+    ChatRenderOptions no_think_tools = no_think;
+    no_think_tools.tools.push_back(ToolDeclaration{"function", "calc", "Add", "{\"type\":\"object\"}"});
+    CHECK(tpl->render(msgs, no_think_tools, &rendered).ok());
+    CHECK(rendered.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+    CHECK(!rendered.ends_with("<|message_model|><|content_text|>"));
+    CHECK(rendered.ends_with("<|end_message|>"));
+
+    // 5. enable_thinking=false with add_generation_prompt=false or trailing assistant: NO prefill.
+    ChatRenderOptions no_gen = no_think;
+    no_gen.add_generation_prompt = false;
+    CHECK(tpl->render(msgs, no_gen, &rendered).ok());
+    CHECK(!rendered.ends_with("<|message_model|><|content_text|>"));
+
+    const std::vector<ChatMessage> with_asst = {
+        ChatMessage{"user", "Hi", "", "", "", {}},
+        ChatMessage{"assistant", "Hello", "", "", "", {}},
+    };
+    CHECK(tpl->render(with_asst, no_think, &rendered).ok());
+    CHECK(rendered.ends_with("<|content_model_end_sampling|>"));
+
+    // 6. enable_thinking=true with effort="none" or 0.0: effort 0, MUST NOT prefill.
+    ChatRenderOptions force_think;
+    force_think.enable_thinking = true;
+    force_think.reasoning_effort_str = "none";
+    CHECK(tpl->render(msgs, force_think, &rendered).ok());
+    CHECK(rendered.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+    CHECK(!rendered.ends_with("<|message_model|><|content_text|>"));
+
+    // 7. enable_thinking unset + effort="none" / 0.0 without tools: disables thinking & prefills.
+    ChatRenderOptions effort_none;
+    effort_none.reasoning_effort_str = "none";
+    CHECK(tpl->render(msgs, effort_none, &rendered).ok());
+    CHECK(rendered.ends_with("<|message_model|><|content_text|>"));
+
+    ChatRenderOptions effort_zero;
+    effort_zero.reasoning_effort_num = 0.0;
+    CHECK(tpl->render(msgs, effort_zero, &rendered).ok());
+    CHECK(rendered.ends_with("<|message_model|><|content_text|>"));
+
+    // 8. Stream parser after `<|message_model|><|content_text|>` prefill: raw BPE tokens (including UTF-8)
+    //    stream directly as DeltaChannel::Content with reasoning_tokens == 0.
+    auto parser = StreamDeltaParser::create(tok, /*starts_in_reasoning=*/false);
+    CHECK(parser != nullptr);
+    std::vector<int32_t> reply_ids;
+    CHECK(tok.encode("4 — café", /*allow_special=*/false, &reply_ids).ok());
+    reply_ids.push_back(id_end_msg);
+    reply_ids.push_back(id_eos);
+
+    std::vector<ParsedStreamDelta> deltas;
+    for (int32_t tid : reply_ids) parser->feed(tid, &deltas);
+    parser->flush(&deltas);
+
+    std::string content;
+    int reasoning_tokens = 0;
+    for (const auto& d : deltas) {
+        if (d.is_reasoning_token) ++reasoning_tokens;
+        CHECK(d.channel != DeltaChannel::Reasoning);
+        if (d.channel == DeltaChannel::Content) content += d.text;
+    }
+    CHECK(reasoning_tokens == 0);
+    CHECK(content == "4 — café");
+}
+
 } // namespace
 
 int main() {
     test_muse_glimmer_thinking_and_parser();
     test_nemochonk_tekken_frontend();
+    test_inkling2_thinking_and_parser();
     std::printf("test_model_frontends: ALL PASS\n");
     return 0;
 }

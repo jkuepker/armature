@@ -9,6 +9,7 @@
 #include "armature/tokenizer.hpp"
 #include "reference_engine.hpp"
 #include "reference_engine.cpp"
+#include "tokenizer/inkling2_specials.hpp"
 #include "tokenizer/nemochonk_specials.hpp"
 #include "tokenizer/tokenizer_internal.hpp"
 
@@ -1668,6 +1669,179 @@ void prop_ssd_strided_striped_ring(std::mt19937_64& rng) {
     std::filesystem::remove_all(dir, ec);
 }
 
+// ---------------------------------------------------------------------------
+// Property 24: Inkling-2-Mini enable_thinking=false precedence, prefill
+//              invariants, render/encode_chat equivalence, and parser routing
+// ---------------------------------------------------------------------------
+void prop_inkling2_thinking_disable_and_parser(std::mt19937_64& rng) {
+    class PropInkling2Tok final : public Tokenizer {
+    public:
+        PropInkling2Tok() {
+            int32_t next = 256;
+            auto add_sp = [&](std::string_view lit) {
+                const int32_t id = next++;
+                sp_to_id_[std::string(lit)] = id;
+                id_to_sp_[id] = std::string(lit);
+                return id;
+            };
+            specials_.pad = add_sp(inkling2_tok::kLitPad);
+            add_sp(inkling2_tok::kLitMsgUser);
+            add_sp(inkling2_tok::kLitMsgModel);
+            add_sp(inkling2_tok::kLitMsgSystem);
+            add_sp(inkling2_tok::kLitMsgTool);
+            add_sp(inkling2_tok::kLitContentText);
+            specials_.eos = add_sp(inkling2_tok::kLitEos);
+            add_sp(inkling2_tok::kLitContentThinking);
+            add_sp(inkling2_tok::kLitEndMessage);
+            add_sp(inkling2_tok::kLitContentToolError);
+            add_sp(inkling2_tok::kLitContentXml);
+            add_sp(inkling2_tok::kLitInvokeToolJson);
+            add_sp(inkling2_tok::kLitInvokeToolText);
+            specials_.stop_ids = {specials_.eos};
+            vocab_size_ = static_cast<uint32_t>(next);
+        }
+        std::string            kind() const override { return std::string(tokenizers::kTiktokenO200k); }
+        uint32_t               vocab_size_real() const noexcept override { return vocab_size_; }
+        const SpecialTokenIds& special_ids() const noexcept override { return specials_; }
+        int32_t                eos_token_id() const noexcept override { return specials_.eos; }
+        int32_t                pad_token_id() const noexcept override { return specials_.pad; }
+        Status encode(std::string_view text, bool /*allow_special*/, std::vector<int32_t>* out_ids) const override {
+            out_ids->clear();
+            for (unsigned char c : text) out_ids->push_back(static_cast<int32_t>(c));
+            return Status::Ok();
+        }
+        std::string decode(const int32_t* ids, size_t count, bool skip_special) const override {
+            std::string out;
+            for (size_t i = 0; i < count; ++i) {
+                const int32_t id = ids[i];
+                if (auto it = id_to_sp_.find(id); it != id_to_sp_.end()) {
+                    if (!skip_special) out += it->second;
+                } else if (id >= 0 && id < 256) {
+                    out.push_back(static_cast<char>(id));
+                }
+            }
+            return out;
+        }
+        std::string token_piece(int32_t token_id) const override {
+            if (auto it = id_to_sp_.find(token_id); it != id_to_sp_.end()) return it->second;
+            if (token_id >= 0 && token_id < 256) return std::string(1, static_cast<char>(token_id));
+            return {};
+        }
+        std::optional<int32_t> special_token_id(std::string_view literal) const override {
+            auto it = sp_to_id_.find(std::string(literal));
+            if (it == sp_to_id_.end()) return std::nullopt;
+            return it->second;
+        }
+
+    private:
+        SpecialTokenIds                          specials_;
+        uint32_t                                 vocab_size_ = 256;
+        std::unordered_map<std::string, int32_t> sp_to_id_;
+        std::unordered_map<int32_t, std::string> id_to_sp_;
+    };
+
+    PropInkling2Tok tok;
+    std::unique_ptr<ChatTemplateRenderer> tpl;
+    CHECK(ChatTemplateRenderer::create(families::kInkling2, tok, &tpl).ok());
+
+    const int32_t id_msg_model    = *tok.special_token_id(inkling2_tok::kLitMsgModel);
+    const int32_t id_content_text = *tok.special_token_id(inkling2_tok::kLitContentText);
+    const int32_t id_end_msg      = *tok.special_token_id(inkling2_tok::kLitEndMessage);
+    const int32_t id_eos          = *tok.special_token_id(inkling2_tok::kLitEos);
+
+    static constexpr const char* kEffortNames[] = {"none", "minimal", "low", "medium", "high", "xhigh", "max"};
+    static constexpr double      kEffortNums[]  = {0.0, 0.1, 0.25, 0.7, 0.9, 0.99};
+    static constexpr const char* kUtf8Chunks[]  = {"4", "hello ", "caf\xC3\xA9", "\xE2\x80\x94", "\xF0\x9F\x9A\x80", " ok\n"};
+
+    for (int trial = 0; trial < 200; ++trial) {
+        std::vector<ChatMessage> msgs;
+        const int n_msgs = static_cast<int>(rng() % 5);
+        for (int i = 0; i < n_msgs; ++i) {
+            const int r = static_cast<int>(rng() % 3);
+            std::string role = (r == 0) ? "system" : (r == 1 ? "user" : "assistant");
+            std::string body = "m" + std::to_string(trial) + "_" + std::to_string(i);
+            std::string think = (role == "assistant" && (rng() % 2 == 0)) ? "plan" : "";
+            msgs.push_back(ChatMessage{role, body, think, "", "", {}});
+        }
+
+        ChatRenderOptions opts;
+        opts.add_generation_prompt = (rng() % 4 != 0);
+        if (rng() % 3 == 0) {
+            opts.tools.push_back(ToolDeclaration{"function", "fn", "desc", "{\"type\":\"object\"}"});
+        }
+        const int et_sel = static_cast<int>(rng() % 3);
+        if (et_sel == 1) opts.enable_thinking = false;
+        else if (et_sel == 2) opts.enable_thinking = true;
+
+        const int eff_sel = static_cast<int>(rng() % 3);
+        if (eff_sel == 1) {
+            opts.reasoning_effort_str = kEffortNames[rng() % 7];
+        } else if (eff_sel == 2) {
+            opts.reasoning_effort_num = kEffortNums[rng() % 6];
+        }
+
+        // Model expected disabled state.
+        bool expected_disabled = false;
+        if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
+            expected_disabled = true;
+        } else if (!(opts.enable_thinking.has_value() && *opts.enable_thinking)) {
+            if (opts.reasoning_effort_str.has_value()) {
+                expected_disabled = (*opts.reasoning_effort_str == "none");
+            } else if (opts.reasoning_effort_num.has_value()) {
+                expected_disabled = (*opts.reasoning_effort_num == 0.0);
+            }
+        }
+        const bool expected_prefill =
+            expected_disabled && opts.add_generation_prompt && opts.tools.empty() &&
+            (msgs.empty() || msgs.back().role != "assistant");
+
+        std::string rendered;
+        CHECK(tpl->render(msgs, opts, &rendered).ok());
+        std::vector<int32_t> ids;
+        bool starts_in_reasoning = true;
+        CHECK(tpl->encode_chat(msgs, opts, &ids, &starts_in_reasoning).ok());
+        CHECK(!starts_in_reasoning);
+        CHECK(tok.decode(ids.data(), ids.size(), /*skip_special=*/false) == rendered);
+
+        if (opts.enable_thinking.has_value() && !*opts.enable_thinking) {
+            CHECK(rendered.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
+        }
+
+        const std::string prefill_lit =
+            std::string(inkling2_tok::kLitMsgModel) + std::string(inkling2_tok::kLitContentText);
+        CHECK(rendered.ends_with(prefill_lit) == expected_prefill);
+        const bool ids_have_prefill =
+            ids.size() >= 2 && ids[ids.size() - 2] == id_msg_model && ids[ids.size() - 1] == id_content_text;
+        CHECK(ids_have_prefill == expected_prefill);
+
+        if (expected_prefill) {
+            // Simulate direct text-channel continuation after prefill: 0 reasoning tokens, exact content.
+            std::string expected_reply;
+            const int n_chunks = 1 + static_cast<int>(rng() % 6);
+            for (int c = 0; c < n_chunks; ++c) {
+                expected_reply += kUtf8Chunks[rng() % 6];
+            }
+            std::vector<int32_t> stream_ids;
+            CHECK(tok.encode(expected_reply, /*allow_special=*/false, &stream_ids).ok());
+            stream_ids.push_back(id_end_msg);
+            stream_ids.push_back(id_eos);
+
+            auto parser = StreamDeltaParser::create(tok, /*starts_in_reasoning=*/false);
+            std::vector<ParsedStreamDelta> deltas;
+            for (int32_t tid : stream_ids) parser->feed(tid, &deltas);
+            parser->flush(&deltas);
+
+            std::string got_content;
+            for (const auto& d : deltas) {
+                CHECK(!d.is_reasoning_token);
+                CHECK(d.channel != DeltaChannel::Reasoning);
+                if (d.channel == DeltaChannel::Content) got_content += d.text;
+            }
+            CHECK(got_content == expected_reply);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1695,6 +1869,7 @@ int main() {
     prop_dp_router_lifetime_balance_and_rotation(rng);
     prop_ssd_tail_index_and_async_cap(rng);
     prop_ssd_strided_striped_ring(rng);
+    prop_inkling2_thinking_disable_and_parser(rng);
     std::printf("prop_armature_core: ALL PASS\n");
     return 0;
 }
